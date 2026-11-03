@@ -1,0 +1,158 @@
+//! Static, read-only test replacement for the service executable. Not a payload.
+use std::{collections::BTreeMap, env, fs, os::unix::fs::MetadataExt, path::Path};
+
+fn tree(path: &Path) {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    println!(
+        "TREE {} {:o} {}:{}",
+        path.display(),
+        metadata.mode() & 0o7777,
+        metadata.uid(),
+        metadata.gid()
+    );
+    if metadata.is_dir() && path != Path::new("/proc") {
+        let mut entries = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        for entry in entries {
+            tree(&entry);
+        }
+    }
+}
+
+fn main() {
+    let args = env::args().collect::<Vec<_>>();
+    let nodekit = args[0] == "/usr/bin/nodekit";
+    let role = if nodekit { "nodekit" } else { "ntpd" };
+    let uid = if nodekit { 10001 } else { 10002 };
+    let caps = if nodekit {
+        "0000000000000000"
+    } else {
+        "0000000002000000"
+    };
+    assert_eq!(
+        &args[1..],
+        if nodekit {
+            vec!["idle"]
+        } else {
+            vec!["-n", "-p", "162.159.200.1"]
+        }
+    );
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let fields = status
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, value)| (key, value.trim()))
+        .collect::<BTreeMap<_, _>>();
+    for key in ["Uid", "Gid"] {
+        assert_eq!(
+            fields[key].split_whitespace().collect::<Vec<_>>(),
+            vec![uid.to_string(); 4]
+        );
+    }
+    assert_eq!(fields["Groups"], "");
+    assert_eq!(fields["NoNewPrivs"], "1");
+    for key in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+        assert_eq!(fields[key], caps, "{key}");
+    }
+    let work = format!("/run/{role}");
+    assert_eq!(env::current_dir().unwrap(), Path::new(&work));
+    let expected = [
+        ("PATH", "/bin:/sbin"),
+        ("LC_ALL", "C"),
+        ("LANG", "C"),
+        ("TZ", "UTC"),
+        ("HOME", work.as_str()),
+        ("TMPDIR", work.as_str()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect::<BTreeMap<_, _>>();
+    assert_eq!(env::vars().collect::<BTreeMap<_, _>>(), expected);
+    for path in [
+        "/init",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/usr/bin/setpriv",
+        "/usr/libexec",
+        "/run/log",
+        "/sys",
+        "/dev/console",
+        "/dev/kmsg",
+        "/oldroot",
+        "/etc/nsswitch.conf",
+    ] {
+        assert!(!Path::new(path).exists(), "unexpected service path: {path}");
+    }
+    assert!(!Path::new(if nodekit { "/run/ntpd" } else { "/run/nodekit" }).exists());
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let mounts = mounts
+        .lines()
+        .map(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            (fields[4], fields[5].split(',').collect::<Vec<_>>())
+        })
+        .collect::<BTreeMap<_, _>>();
+    for path in [
+        "/",
+        args[0].as_str(),
+        "/etc/passwd",
+        "/etc/hosts",
+        "/etc/resolv.conf",
+    ] {
+        for flag in ["ro", "nosuid", "nodev"] {
+            assert!(mounts[path].contains(&flag), "{path}: {flag}");
+        }
+    }
+    for path in [work.as_str(), "/tmp"] {
+        for flag in ["rw", "nosuid", "nodev", "noexec"] {
+            assert!(mounts[path].contains(&flag), "{path}: {flag}");
+        }
+    }
+    for flag in ["ro", "nosuid", "nodev", "noexec"] {
+        assert!(mounts["/proc"].contains(&flag));
+    }
+    assert!(
+        !mounts
+            .keys()
+            .any(|path| *path == "/oldroot" || path.starts_with("/oldroot/"))
+    );
+    let tmp = fs::metadata("/tmp").unwrap();
+    let workspace = fs::metadata(&work).unwrap();
+    assert_eq!((tmp.dev(), tmp.ino()), (workspace.dev(), workspace.ino()));
+    assert_eq!(
+        (workspace.uid(), workspace.gid(), workspace.mode() & 0o7777),
+        (uid, uid, 0o700)
+    );
+    for fd in 0..=2 {
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:\t"))
+            .unwrap();
+        let flags = u32::from_str_radix(flags, 8).unwrap();
+        assert_eq!(flags & 3, u32::from(fd != 0));
+        assert_eq!(flags & (0o2000 | 0o4000 | 0o2000000), 0);
+    }
+    assert_eq!(Path::new("/proc/self/fd/3").exists(), nodekit);
+    for entry in fs::read_dir("/proc/self/fd").unwrap() {
+        let entry = entry.unwrap();
+        let fd = entry.file_name().to_string_lossy().parse::<u32>().unwrap();
+        if fd > 3 {
+            assert_eq!(
+                fs::read_link(entry.path()).unwrap(),
+                Path::new(&format!("/proc/{}/fd", std::process::id())),
+                "inherited setup FD {fd}"
+            );
+        }
+    }
+    println!(
+        "PROBE {role} PID {} UID {uid} CAPS {caps} TOOL_FDS_CLOSED",
+        std::process::id()
+    );
+    tree(Path::new("/"));
+}
