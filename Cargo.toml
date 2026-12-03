@@ -5,6 +5,9 @@ default-run = "nodekit"
 edition.workspace = true
 publish.workspace = true
 
+[features]
+fs-verity = ["dep:composefs-ioctls"]
+
 [dependencies]
 attestation = { path = "crates/attestation" }
 anyhow = "1"
@@ -20,15 +23,18 @@ sha2 = "=0.10.9"
 zeroize = "=1.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "=1.53.2", features = ["rt", "sync", "net", "time", "macros", "io-util"] }
+tokio = { version = "=1.53.2", features = ["rt", "sync", "net", "time", "macros", "io-util", "fs"] }
 hyper = { version = "=1.11.0", default-features = false, features = ["server", "http2"] }
 hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio"] }
 http-body-util = { version = "=0.1.5", default-features = false }
 h2 = "=0.4.18"
 x509-parser = { version = "=0.18.1", default-features = false, features = ["verify"] }
 
-rustix = { version = "=1.1.6", features = ["process", "thread"] }
+rustix = { version = "=1.1.6", features = ["event", "fs", "mount", "process", "thread"] }
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+composefs-ioctls = { version = "=0.10.1", optional = true }
 
 [dev-dependencies]
 # Enable TLS 1.2 only for a negative client test; the server explicitly requires 1.3.
