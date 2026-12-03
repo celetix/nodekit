@@ -1,27 +1,24 @@
-use std::{env, process::ExitCode, thread};
+use std::process::ExitCode;
 
-const VERSION: &str = concat!("nodekit ", env!("CARGO_PKG_VERSION"));
-const HELP: &str = "Usage: nodekit [idle | --help | --version]\n\nIdle is a blocking placeholder, not a server. Serving, TLS, inference, attestation and kernel log reading are not implemented.";
+use attestation::{Attester as _, tdx::Attester};
+use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 
 fn main() -> ExitCode {
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    match args.as_slice() {
-        [] | ["--help" | "-h"] => println!("{HELP}"),
-        ["--version" | "-V"] => println!("{VERSION}"),
-        ["idle"] => loop {
-            // No timers, busy-spin, listeners or descriptor readers. A spurious
-            // wakeup only parks again. Default termination signals remain intact.
-            thread::park();
-        },
-        ["serve", ..] => {
-            eprintln!("nodekit: serving is not implemented; refusing to start");
-            return ExitCode::FAILURE;
-        }
-        _ => {
-            eprintln!("nodekit: unsupported command; use --help");
-            return ExitCode::FAILURE;
+    // Retain compile-time metadata until the protocol consumes it. The image
+    // producer also checks the final linked binary, not just this reference.
+    std::hint::black_box((nodekit::MANIFEST, nodekit::PROVIDER, nodekit::REVISION));
+
+    match (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Own one process key before constructing any runtime or connection.
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let attester = Attester::open()?;
+
+        nodekit::run(key, attester)
+    })() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("nodekit: {error}");
+            ExitCode::FAILURE
         }
     }
-    ExitCode::SUCCESS
 }
