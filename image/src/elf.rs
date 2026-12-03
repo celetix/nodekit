@@ -1,90 +1,9 @@
-use std::{
-    collections::{BTreeSet, VecDeque},
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::Command,
-};
+//! Guest executables must be static PIE. There is no dynamic closure fallback.
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use anyhow::{Context, Result, ensure};
 
 use crate::source::{capture, tool};
-
-const SYSTEM_LIB: &str = "/usr/lib/x86_64-linux-gnu";
-const GUEST_LIB: &str = "lib/x86_64-linux-gnu";
-const INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
-
-struct Elf {
-    interpreter: Option<String>,
-    needed: Vec<String>,
-    soname: Option<String>,
-}
-
-fn inspect(path: &Path) -> Result<Elf> {
-    let bytes = fs::read(path)?;
-    ensure!(
-        bytes.len() >= 64 && &bytes[..6] == b"\x7fELF\x02\x01" && bytes[18..20] == [62, 0],
-        "not x86_64 ELF: {}",
-        path.display()
-    );
-    let program = capture(
-        tool("readelf")
-            .args(["--program-headers", "--wide"])
-            .arg(path),
-    )?;
-    let dynamic = capture(tool("readelf").args(["--dynamic", "--wide"]).arg(path))?;
-    parse(&program, &dynamic)
-}
-
-fn parse(program: &str, dynamic: &str) -> Result<Elf> {
-    ensure!(
-        !dynamic.contains("(RPATH)")
-            && !dynamic.contains("(RUNPATH)")
-            && !dynamic.contains("(FILTER)")
-            && !dynamic.contains("(AUXILIARY)"),
-        "unsupported ELF runtime search/filter policy"
-    );
-    let interpreters = program
-        .lines()
-        .filter_map(|line| {
-            line.split_once("[Requesting program interpreter: ")
-                .map(|(_, value)| value.trim_end_matches(']').trim().to_owned())
-        })
-        .collect::<Vec<_>>();
-    ensure!(interpreters.len() <= 1, "ambiguous ELF interpreter");
-    let mut needed = Vec::new();
-    let mut soname = None;
-    for line in dynamic.lines() {
-        if line.contains("(NEEDED)") || line.contains("(SONAME)") {
-            let name = line
-                .split_once('[')
-                .and_then(|(_, s)| s.strip_suffix(']'))
-                .context("invalid ELF dynamic name")?;
-            ensure!(
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
-                    && name != "."
-                    && name != "..",
-                "invalid ELF dependency name"
-            );
-            if line.contains("(NEEDED)") {
-                needed.push(name.into());
-            } else {
-                ensure!(
-                    soname.replace(name.into()).is_none(),
-                    "duplicate ELF SONAME"
-                );
-            }
-        }
-    }
-    Ok(Elf {
-        interpreter: interpreters.into_iter().next(),
-        needed,
-        soname,
-    })
-}
 
 /// Static PIE still has relocation metadata, but no external interpreter or
 /// startup library closure. This does not establish runtime ASLR or rule out dlopen.
@@ -142,67 +61,20 @@ fn check_static_pie_metadata(program: &str, dynamic: &str) -> Result<()> {
 }
 
 pub fn package_static_pie(binary: &Path, root: &Path, executable: &str) -> Result<()> {
-    verify_static_pie(binary)?;
-    install(binary, &root.join(executable), true)?;
-    normalize_directories(root)?;
-    verify_static_pie(&root.join(executable))
-}
-
-fn install(source: &Path, destination: &Path, executable: bool) -> Result<()> {
-    let parent = destination.parent().context("artifact has no parent")?;
-    fs::create_dir_all(parent)?;
-    fs::copy(source, destination)?;
-    fs::set_permissions(
-        destination,
-        fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
-    )?;
-    Ok(())
-}
-
-/// Materialize only `DT_NEEDED` closure from the pinned target environment. This
-/// intentionally does not guess plugins, NSS, certificates or Python resources.
-/// Symlink aliases are copied as regular files at the required guest names.
-pub fn package(binary: &Path, root: &Path, executable: &str) -> Result<()> {
-    let info = inspect(binary)?;
+    let metadata = fs::symlink_metadata(binary)?;
     ensure!(
-        info.interpreter.as_deref() == Some(INTERPRETER),
-        "unexpected GNU ELF interpreter"
+        metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o755,
+        "guest executable must be a regular mode-0755 file"
     );
-    install(binary, &root.join(executable), true)?;
-    let loader = Path::new(SYSTEM_LIB).join("ld-linux-x86-64.so.2");
-    install(
-        &loader,
-        &root.join(INTERPRETER.trim_start_matches('/')),
-        true,
-    )?;
-
-    let mut queue = VecDeque::from(info.needed);
-    queue.extend(inspect(&loader)?.needed);
-    let mut visited = BTreeSet::new();
-    while let Some(name) = queue.pop_front() {
-        if !visited.insert(name.clone()) {
-            continue;
-        }
-        let source = Path::new(SYSTEM_LIB)
-            .join(&name)
-            .canonicalize()
-            .with_context(|| format!("resolve target library {name}"))?;
-        ensure!(
-            source.starts_with(Path::new(SYSTEM_LIB)),
-            "library escapes approved sysroot: {name}"
-        );
-        let library = inspect(&source)?;
-        ensure!(
-            library.soname.as_deref() == Some(&name),
-            "SONAME mismatch for {name}"
-        );
-        queue.extend(library.needed);
-        install(&source, &root.join(GUEST_LIB).join(name), false)?;
-    }
+    verify_static_pie(binary)?;
+    let destination = root.join(executable);
+    fs::create_dir_all(destination.parent().context("artifact has no parent")?)?;
+    fs::copy(binary, &destination)?;
     normalize_directories(root)?;
-    verify(root, executable)
+    verify_static_pie(&destination)
 }
 
+/// Construct owned payload directories; never repair executable/source modes.
 pub fn normalize_directories(root: &Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(root)?.is_dir(),
@@ -216,52 +88,6 @@ pub fn normalize_directories(root: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn verify(root: &Path, executable: &str) -> Result<()> {
-    let info = inspect(&root.join(executable))?;
-    ensure!(
-        info.interpreter.as_deref() == Some(INTERPRETER),
-        "unexpected packaged interpreter"
-    );
-    let loader = root.join(INTERPRETER.trim_start_matches('/'));
-    ensure!(
-        fs::symlink_metadata(&loader)?.is_file(),
-        "missing regular ELF loader"
-    );
-    let mut queue = VecDeque::from(info.needed);
-    queue.extend(inspect(&loader)?.needed);
-    let mut visited = BTreeSet::new();
-    while let Some(name) = queue.pop_front() {
-        if !visited.insert(name.clone()) {
-            continue;
-        }
-        let path = root.join(GUEST_LIB).join(&name);
-        ensure!(
-            fs::symlink_metadata(&path)?.is_file(),
-            "missing regular packaged library {name}"
-        );
-        let library = inspect(&path)?;
-        ensure!(
-            library.soname.as_deref() == Some(&name),
-            "packaged SONAME mismatch for {name}"
-        );
-        queue.extend(library.needed);
-    }
-    Ok(())
-}
-
-/// Smoke execution uses the packaged loader/libraries, never host ldd. A real
-/// empty-root test is additionally required: this alone is not chroot isolation.
-pub fn command(root: &Path, executable: &str) -> Result<Command> {
-    let root = root.canonicalize()?;
-    let loader = root.join(INTERPRETER.trim_start_matches('/'));
-    let mut command = tool(loader.to_str().context("non-UTF8 loader path")?);
-    command
-        .args(["--inhibit-cache", "--library-path"])
-        .arg(root.join(GUEST_LIB))
-        .arg(root.join(executable));
-    Ok(command)
 }
 
 #[cfg(test)]
@@ -315,16 +141,23 @@ mod tests {
     }
 
     #[test]
-    fn parser_rejects_path_injection_and_ambient_search() {
-        assert!(parse("", "  (NEEDED) Shared library: [../bad.so]").is_err());
-        assert!(parse("", "  (RUNPATH) Library runpath: [/tmp]").is_err());
-        assert!(parse("", "  (NEEDED) Shared library: [libc.so.6]").is_ok());
-        assert!(
-            parse(
-                "",
-                "  (SONAME) Library soname: [libc.so.6]\n  (SONAME) Library soname: [other.so]"
-            )
-            .is_err()
-        );
+    fn packaging_rejects_permissions_and_symlinks_before_any_tool_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("binary");
+        fs::write(&binary, b"not yet an ELF").unwrap();
+        for mode in [0o644, 0o4755, 0o777] {
+            fs::set_permissions(&binary, fs::Permissions::from_mode(mode)).unwrap();
+            let error =
+                package_static_pie(&binary, &root.path().join("payload"), "bin/tool").unwrap_err();
+            assert!(error.to_string().contains("regular mode-0755"));
+            assert_eq!(
+                fs::metadata(&binary).unwrap().permissions().mode() & 0o7777,
+                mode
+            );
+        }
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&binary, &link).unwrap();
+        assert!(package_static_pie(&link, &root.path().join("payload"), "bin/tool").is_err());
+        assert!(!root.path().join("payload").exists());
     }
 }

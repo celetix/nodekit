@@ -1,4 +1,5 @@
-//! Opt-in unprivileged producer verification; never starts a DHCP client or guest.
+//! Opt-in end-to-end replacement for the old Docker-context network fixture.
+//! Uses the normal image CLI twice; never starts a DHCP client or a guest.
 use super::*;
 use crate::{
     manifest::{Manifest, NetworkProfile},
@@ -6,85 +7,66 @@ use crate::{
 };
 
 #[test]
-#[ignore = "Linux/amd64 pinned build image, offline archives and NODEKIT_NETWORK_TEST_ROOT required"]
+#[ignore = "two full native Nix builds, approved build.lock and NODEKIT_TEST_IMAGE_CLI required"]
 fn build_network_components_and_check_reproducibility() {
     assert_eq!(std::env::consts::OS, "linux");
     assert_eq!(std::env::consts::ARCH, "x86_64");
-    let root = PathBuf::from(
-        std::env::var_os("NODEKIT_NETWORK_TEST_ROOT").expect("isolated output directory"),
-    );
-    let manifest = Manifest::parse(include_bytes!("../../manifest.toml")).unwrap();
+    let cli = PathBuf::from(std::env::var_os("NODEKIT_TEST_IMAGE_CLI").expect("built image CLI"))
+        .canonicalize()
+        .unwrap();
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let bytes = fs::read(checkout.join("manifest.toml")).unwrap();
+    let manifest = Manifest::parse(&bytes).unwrap();
+    assert_eq!(manifest.assembly.network_profile, NetworkProfile::Dhcp);
     let recipe = prepare(&manifest).unwrap();
-    let mut context = BuildContext {
-        compiler: "gcc-14".into(),
-        environment_sha256: "fixture-not-production-environment".into(),
-        build_image: "fixture-not-production-environment".into(),
-        provenance: Provenance {
-            manifest_sha256: "fixture".into(),
-            recipe_sha256: recipe.sources.hash(),
-        },
-        cache: root.join("cache"),
-        sources: recipe.sources,
-        artifacts: root.join("first"),
-    };
-    let producer = dhcpcd::Dhcpcd(manifest.components.dhcpcd.as_ref().unwrap());
-    let first = build(&producer, &context).unwrap();
-    context.artifacts = root.join("second-location");
-    let archive = &manifest.components.dhcpcd.as_ref().unwrap().sha256;
-    fs::create_dir_all(root.join("cache-second/downloads")).unwrap();
-    fs::copy(
-        context.cache.join("downloads").join(archive),
-        root.join("cache-second/downloads").join(archive),
-    )
-    .unwrap();
-    context.cache = root.join("cache-second");
-    let second = build(&producer, &context).unwrap();
-    assert_eq!(
-        receipt("dhcpcd", &first).unwrap(),
-        receipt("dhcpcd", &second).unwrap()
-    );
-
-    context.artifacts = root.join("first");
-    context.cache = root.join("cache");
-    let tools = build(
-        &busybox::BusyBox {
-            pin: &manifest.components.busybox,
-            variant: busybox::Variant::Dhcp,
-        },
-        &context,
-    )
-    .unwrap();
-    let dependency = Dependency::open("busybox-dhcp", tools).unwrap();
-    for hook in [
-        "usr/libexec/dhcpcd-run-hooks",
-        "usr/libexec/dhcpcd-hooks/20-resolv.conf",
+    let runtime = nodekit::Nodekit::load(checkout, "gcp", nodekit::TEST_REVISION).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut outputs = Vec::new();
+    for name in ["first", "different-location"] {
+        let workspace = root.path().join(name);
+        fs::create_dir(&workspace).unwrap();
+        runtime.stage(&workspace, &recipe.sources).unwrap();
+        assert_eq!(fs::read(workspace.join("manifest.toml")).unwrap(), bytes);
+        assert!(
+            std::process::Command::new(&cli)
+                .current_dir(&workspace)
+                .args(["--profile", "gcp"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read(workspace.join("manifest.toml")).unwrap(), bytes);
+        outputs.push(workspace.join("target/image/artifacts"));
+    }
+    for name in [
+        "kernel",
+        "busybox-init",
+        "busybox-ntpd",
+        "init",
+        "nodekit",
+        "busybox-dhcp",
+        "dhcpcd",
+        "assembly",
+        "gcp-assembly",
     ] {
-        busybox::BusyBox::check_script(
-            &dependency,
-            busybox::Variant::Dhcp,
-            &first.join("payload").join(hook),
+        let first = receipt(
+            name,
+            &outputs[0]
+                .join(name)
+                .join("current")
+                .canonicalize()
+                .unwrap(),
         )
         .unwrap();
+        let second = receipt(
+            name,
+            &outputs[1]
+                .join(name)
+                .join("current")
+                .canonicalize()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first, second, "independent producer mismatch: {name}");
     }
-    let setup = build(
-        &busybox::BusyBox {
-            pin: &manifest.components.busybox,
-            variant: busybox::Variant::Init,
-        },
-        &context,
-    )
-    .unwrap();
-    let init = build(
-        &init::Init::new(setup, NetworkProfile::Dhcp).unwrap(),
-        &context,
-    )
-    .unwrap();
-    assert_eq!(
-        fs::read(init.join("init")).unwrap(),
-        init::Init::render(NetworkProfile::Dhcp).unwrap()
-    );
-    println!(
-        "NETWORK_COMPONENT_FIXTURE={} (not a full assembly or guest boot)",
-        root.display()
-    );
 }

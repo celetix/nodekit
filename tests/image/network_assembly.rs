@@ -70,13 +70,38 @@ fn static_addresses_affect_only_static_identity_and_ntp_is_separate() {
 }
 
 #[test]
+fn targets_cannot_consume_each_others_dependency_sets() {
+    for (names, target) in [(NAMES, Target::Ca), (CA_NAMES, Target::Node)] {
+        let paths = names
+            .iter()
+            .map(|name| ((*name).into(), PathBuf::from("missing")))
+            .collect();
+        assert!(
+            Assembly::new(paths, NetworkProfile::Static, target)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("wrong assembly dependency set")
+        );
+    }
+    assert_eq!(
+        ext4::Layout::for_target(Target::Node).bytes,
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        ext4::Layout::for_target(Target::Ca).bytes,
+        256 * 1024 * 1024
+    );
+}
+
+#[test]
 fn profile_selects_exact_dependency_set_before_opening_artifacts() {
     let paths: BTreeMap<String, PathBuf> = NAMES
         .iter()
         .map(|name| ((*name).into(), PathBuf::from("missing")))
         .collect();
     assert!(
-        Assembly::new(paths.clone(), NetworkProfile::Dhcp)
+        Assembly::new(paths.clone(), NetworkProfile::Dhcp, crate::Target::Node)
             .err()
             .unwrap()
             .to_string()
@@ -86,7 +111,7 @@ fn profile_selects_exact_dependency_set_before_opening_artifacts() {
     with_dhcp.insert("dhcpcd".into(), PathBuf::from("missing"));
     // A daemon alone is not a complete DHCP payload: hooks need the tools too.
     assert!(
-        Assembly::new(with_dhcp.clone(), NetworkProfile::Dhcp)
+        Assembly::new(with_dhcp.clone(), NetworkProfile::Dhcp, crate::Target::Node)
             .err()
             .unwrap()
             .to_string()
@@ -94,7 +119,7 @@ fn profile_selects_exact_dependency_set_before_opening_artifacts() {
     );
     with_dhcp.insert("busybox-dhcp".into(), PathBuf::from("missing"));
     assert!(
-        Assembly::new(with_dhcp, NetworkProfile::Static)
+        Assembly::new(with_dhcp, NetworkProfile::Static, crate::Target::Node)
             .err()
             .unwrap()
             .to_string()

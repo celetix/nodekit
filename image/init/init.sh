@@ -1,6 +1,6 @@
 #!/bin/busybox-init sh
-# Single initramfs /init: boot preparation, supervision and fixed-role children.
-# Nodekit is an idle placeholder, not a server. No kernel log reader or service seccomp yet.
+# /init on the kernel-mounted ext4 RAM root: preparation, supervision and roles.
+# Nodekit serves TLS and key-bound evidence on 0.0.0.0:443, not inference or image approval. No kernel log reader or service seccomp yet.
 set -efu
 PATH=/bin:/sbin
 IFS=' 	
@@ -12,8 +12,7 @@ umask 077
 SELF=/init
 BOOT=/bin/busybox-init
 SETPRIV=/usr/bin/setpriv
-LOADER=/lib64/ld-linux-x86-64.so.2
-LIBRARIES=/lib/x86_64-linux-gnu
+APPLICATION_ROLE=@APPLICATION_ROLE@
 preparation_fds=0
 dhcp_pid=
 log_pid=
@@ -39,33 +38,27 @@ stop() {
     if [ "$$" -ne 1 ]; then exit 125; fi
     trap - EXIT CHLD
     trap '' HUP INT TERM
-    printf 'init: stopped (%s)\n' "$1" >&2
+    # Never write shutdown diagnostics into a full or readerless FIFO.
+    # Before logging starts /dev may not be mounted: close outputs rather than
+    # creating a regular /dev/null through a failed boot path.
     if [ -n "$log_pid" ]; then
-        # Kill writers (including adopted hook children), but let tee finish
-        # its current block and queued FIFO bytes. This is a PID-1-only scan.
+        exec >/dev/null 2>&1 4>&-
+        # Signal writers (including adopted children) first, tee last. Do not
+        # wait for exits or draining: queued tail bytes may be lost. A racing
+        # fork or uninterruptible process is left to the kernel's poweroff.
         set +f
         for process in /proc/[0-9]*; do
             set -f
             pid=${process##*/}
             case "$pid" in 1|"$log_pid") continue ;; esac
-            clean "$BOOT" kill -KILL "$pid" 2>/dev/null || :
+            clean "$BOOT" kill -KILL "$pid" || :
         done
         set -f
-        # No inherited writer remains in tee. Closing our bootstrap anchor
-        # allows EOF after the service writers exit.
-        exec 4>&-
-        if child_running "$log_pid"; then
-            # A stalled console or a late writer must not prevent shutdown.
-            ( "$BOOT" sleep 2; "$BOOT" kill -KILL "$log_pid" ) </dev/null >/dev/null 2>&1 &
-            log_deadline_pid=$!
-            wait "$log_pid" || printf '%s\n' 'init: log drain incomplete' >&2
-            clean "$BOOT" kill -KILL "$log_deadline_pid" 2>/dev/null || :
-        else
-            wait "$log_pid" || printf '%s\n' 'init: log consumer failed' >&2
-        fi
+        clean "$BOOT" kill -KILL "$log_pid" || :
+    else
+        exec 1>&- 2>&- 4>&-
+        clean "$BOOT" kill -KILL -1 || :
     fi
-    # No service grace period or restart; finish off any racing/orphan child.
-    clean "$BOOT" kill -KILL -1 || :
     exec "$BOOT" env -i "$BOOT" poweroff -f
     exit 125
 }
@@ -186,31 +179,69 @@ configure_dhcp() {
     stop dhcp-timeout
 }
 
+start_logging() {
+    must "$BOOT" mkdir -m 0700 /run/log
+    must "$BOOT" mount -t tmpfs -o nosuid,nodev,noexec,size=4m,nr_inodes=32,mode=0700 tmpfs /run/log
+    : > /run/log/system.log
+    must "$BOOT" mkfifo -m 0600 /run/log/system.pipe
+    # Bootstrap-only RDWR anchor. Neither tee nor helpers inherit it.
+    exec 4<>/run/log/system.pipe
+    "$BOOT" env -i PATH=/bin:/sbin LC_ALL=C LANG=C TZ=UTC HOME=/ \
+        "$BOOT" tee -a /run/log/system.log </run/log/system.pipe >/dev/console 2>/dev/console 4>&- &
+    log_pid=$!
+    exec >/run/log/system.pipe 2>&1
+
+    # A successful parent-side open is not proof that tee has opened its input:
+    # FD 4 also counts as a reader. Check the actual child FD before dropping it.
+    # These startup-only metadata probes end on readiness or child failure;
+    # there is no fixed startup sleep and no steady-state polling.
+    log_pipe_id=$(clean "$BOOT" stat -L -c '%d:%i' /run/log/system.pipe) || stop stat-log-pipe
+    while :; do
+        child_running "$log_pid" || stop log-stream-exited
+        log_input_id=$(clean "$BOOT" stat -L -c '%d:%i' "/proc/$log_pid/fd/0" 2>/dev/null) || log_input_id=
+        [ "$log_input_id" = "$log_pipe_id" ] && break
+    done
+    exec 4>&-
+}
+
+@CA_FUNCTIONS@
+
 prepare_boot() {
     for directory in /dev /proc /sys /run /tmp; do
         [ -d "$directory" ] && [ ! -L "$directory" ] || stop invalid-mountpoint
     done
 
     must /bin/busybox-init mount -t devtmpfs -o nosuid devtmpfs /dev
+    # devtmpfs supplies the real node, not the archive placeholder. Seal it
+    # before handing a read-only descriptor to the unprivileged Nodekit role.
+    if [ "$APPLICATION_ROLE" = nodekit ]; then
+        [ ! -L /dev/kmsg ] || stop invalid-kmsg-device
+        check_device /dev/kmsg 1:b
+        must /bin/busybox-init chown 0:0 /dev/kmsg
+        must /bin/busybox-init chmod 0600 /dev/kmsg
+        check_kmsg /dev/kmsg
+    fi
     must /bin/busybox-init mount -t proc -o nosuid,nodev,noexec,hidepid=2 proc /proc
+    boot_root_found=0
+    while read -r boot_id boot_parent boot_device boot_root boot_target boot_options boot_tail; do
+        [ "$boot_target" = / ] || continue
+        [ "$boot_device" = 1:0 ] || fail unexpected-root-device
+        case " $boot_tail " in *' - ext4 '*) ;; *) fail unexpected-root-filesystem ;; esac
+        boot_root_found=1
+    done < /proc/self/mountinfo
+    [ "$boot_root_found" -eq 1 ] || fail missing-root-mount
+    must /bin/busybox-init mount -t tmpfs -o @RUN_OPTIONS@ tmpfs /run
+    start_logging
+    printf '%s\n' 'init: kernel-mounted ext4 root on ram0 (1:0)'
     must /bin/busybox-init mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys
-    must /bin/busybox-init mount -t tmpfs -o nosuid,nodev,noexec,size=16m,nr_inodes=1024,mode=0755 tmpfs /run
     must /bin/busybox-init mount -t tmpfs -o nosuid,nodev,noexec,size=64m,nr_inodes=4096,mode=1777 tmpfs /tmp
 
-    must /bin/busybox-init mkdir -m 0700 /run/log /run/nodekit /run/ntpd
-    must /bin/busybox-init mount -t tmpfs -o nosuid,nodev,noexec,size=4m,nr_inodes=32,mode=0700 tmpfs /run/log
-    : > /run/log/system.log
-    must /bin/busybox-init mkfifo -m 0600 /run/log/system.pipe
-    # Linux FIFO read/write anchor avoids open-order deadlock and premature
-    # EOF before writers start. It belongs only to PID 1, never a service/tee.
-    exec 4<>/run/log/system.pipe
-    "$BOOT" env -i PATH=/bin:/sbin LC_ALL=C LANG=C TZ=UTC HOME=/ \
-        "$BOOT" tee -a /run/log/system.log </run/log/system.pipe >/dev/console 2>/dev/console 4>&- &
-    log_pid=$!
-    must /bin/busybox-init chown 10001:10001 /run/nodekit
+    must /bin/busybox-init mkdir -m 0700 "/run/$APPLICATION_ROLE" /run/ntpd
+    must /bin/busybox-init chown 10001:10001 "/run/$APPLICATION_ROLE"
     must /bin/busybox-init chown 10002:10002 /run/ntpd
     must /bin/busybox-init mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup
-    # Retained boot mount only; per-service cgroup/rlimit enforcement is out of scope.
+    # Node/NTPD retain their existing limits. CA owns a bounded child cgroup.
+@APPLICATION_BOOT@
     printf '%s\n' 3 > /proc/sys/kernel/yama/ptrace_scope
 
     must /bin/busybox-init ip link set lo up
@@ -253,7 +284,7 @@ supervise() {
     "$BOOT" env -i PATH=/bin:/sbin LC_ALL=C LANG=C TZ=UTC HOME=/ \
         /bin/busybox-init sh "$SELF" --role ntpd </dev/null >/run/log/system.pipe 2>&1 4>&- &
     "$BOOT" env -i PATH=/bin:/sbin LC_ALL=C LANG=C TZ=UTC HOME=/ \
-        /bin/busybox-init sh "$SELF" --role nodekit </dev/null >/run/log/system.pipe 2>&1 4>&- &
+        /bin/busybox-init sh "$SELF" --role "$APPLICATION_ROLE" </dev/null >/run/log/system.pipe 2>&1 4>&- &
     wait
     stop services-ended
 }
@@ -357,7 +388,7 @@ check_extra_fds() {
         case "$descriptor" in ''|*[!0-9]*) fail invalid-fd-number ;; esac
         case "$descriptor" in
             0|1|2|3) continue ;;
-            4|5|6|7|8) [ "$preparation_fds" != 1 ] || continue ;;
+            4|5|6) [ "$preparation_fds" != 1 ] || continue ;;
         esac
         read_fd_flags "$descriptor"
         [ "$((fd_flags & 02000000))" -ne 0 ] || fail unexpected-inherited-fd
@@ -383,7 +414,7 @@ check_descriptors() {
             read_fd_flags 3
             [ "$((fd_flags & (3 | 02000000 | 010000000)))" -eq 0 ] || fail invalid-kmsg-flags
             ;;
-        ntpd) [ ! -e "/proc/$$/fd/3" ] || fail unexpected-kmsg-fd ;;
+        ntpd|ca) [ ! -e "/proc/$$/fd/3" ] || fail unexpected-kmsg-fd ;;
     esac
     if [ "$preparation_fds" = 1 ]; then check_preparation_fds; fi
     check_extra_fds
@@ -414,14 +445,12 @@ select_preparation_fds() {
     BOOT=/proc/self/fd/4/busybox-init
     SELF=/proc/self/fd/5
     SETPRIV=/proc/self/fd/6
-    LIBRARIES=/proc/self/fd/7
-    LOADER=/proc/self/fd/8/ld-linux-x86-64.so.2
 }
 
 check_preparation_fds() {
-    for descriptor in 4 5 6 7 8; do
+    for descriptor in 4 5 6; do
         case "$descriptor" in
-            4|7|8) [ -d "/proc/$$/fd/$descriptor" ] || fail invalid-preparation-directory ;;
+            4) [ -d "/proc/$$/fd/$descriptor" ] || fail invalid-preparation-directory ;;
             5|6) [ -f "/proc/$$/fd/$descriptor" ] || fail invalid-preparation-file ;;
         esac
         read_fd_flags "$descriptor"
@@ -432,13 +461,12 @@ check_preparation_fds() {
 }
 
 open_preparation_fds() {
-    for path in /bin "$SELF" "$SETPRIV" "$LIBRARIES" /lib64; do
+    for path in /bin "$SELF" "$SETPRIV"; do
         [ ! -L "$path" ] || fail symlink-preparation-source
     done
-    exec 4</bin 5<"$SELF" 6<"$SETPRIV" 7<"$LIBRARIES" 8</lib64
+    exec 4</bin 5<"$SELF" 6<"$SETPRIV" 7<&- 8<&-
     [ "/proc/$$/fd/4" -ef /bin ] && [ "/proc/$$/fd/5" -ef "$SELF" ] &&
-        [ "/proc/$$/fd/6" -ef "$SETPRIV" ] && [ "/proc/$$/fd/7" -ef "$LIBRARIES" ] &&
-        [ "/proc/$$/fd/8" -ef /lib64 ] || fail wrong-preparation-source
+        [ "/proc/$$/fd/6" -ef "$SETPRIV" ] || fail wrong-preparation-source
     select_preparation_fds
     check_preparation_fds
 }
@@ -457,6 +485,31 @@ bind_readonly() {
     mount_view -o remount,bind,ro,nosuid,nodev none "$target"
 }
 
+bind_attestation() {
+    # Project only four attributes of the fixed TDX slot, not configfs or its
+    # directory management interface. Only inblob is writable by this role.
+    slot=/sys/kernel/config/tsm/report/nodekit
+    [ -d "$slot" ] && [ ! -L "$slot" ] || fail invalid-report-slot
+    owner=$(clean "$BOOT" stat -c '%u:%g:%a' "$slot") || fail stat-report-slot
+    [ "$owner" = 0:10001:750 ] || fail unsafe-report-slot
+    must /bin/busybox-init mkdir -m 0750 "$sandbox/attestation"
+    must /bin/busybox-init chown 0:10001 "$sandbox/attestation"
+    for attribute in inblob outblob provider generation; do
+        source=$slot/$attribute
+        target=$sandbox/attestation/$attribute
+        [ -f "$source" ] && [ ! -L "$source" ] || fail invalid-report-attribute
+        case "$attribute" in
+            inblob) permissions=620; access=rw ;;
+            *) permissions=440; access=ro ;;
+        esac
+        owner=$(clean "$BOOT" stat -c '%u:%g:%a' "$source") || fail stat-report-attribute
+        [ "$owner" = "0:10001:$permissions" ] || fail unsafe-report-attribute
+        : > "$target" || fail create-report-target
+        mount_view --bind "$source" "$target"
+        mount_view -o "remount,bind,$access,nosuid,nodev,noexec" none "$target"
+    done
+}
+
 prepare_filesystem() {
     [ -e /proc/self/ns/mnt ] && [ -e /proc/1/ns/mnt ] || fail missing-mount-namespace
     [ ! /proc/self/ns/mnt -ef /proc/1/ns/mnt ] || fail shared-init-namespace
@@ -464,7 +517,7 @@ prepare_filesystem() {
 
     [ ! -e "$sandbox" ] && [ ! -L "$sandbox" ] || fail existing-sandbox
     must /bin/busybox-init mkdir -m 0700 "$sandbox"
-    mount_view -t tmpfs -o mode=0755,nosuid,nodev tmpfs "$sandbox"
+    mount_view -t tmpfs -o @SERVICE_ROOT_OPTIONS@ tmpfs "$sandbox"
     # Explicit searchable parents: the global umask is 077, but service UIDs
     # must traverse /usr and /etc after privilege drop. Workspaces stay 0700.
     for directory in usr usr/bin usr/sbin etc run proc dev tmp oldroot; do
@@ -481,17 +534,30 @@ prepare_filesystem() {
     # Only ntpd needs its peer data; DHCP does not select a time authority.
     if [ "$role" = ntpd ]; then bind_readonly /etc/ntp.conf; fi
 
-    # Only this role's workspace is writable. Global /tmp, logs, the other
-    # workspace and TSM are not bound. /tmp aliases the same workspace inode.
+    if [ "$role" = "$APPLICATION_ROLE" ]; then
+        bind_attestation
+        @APPLICATION_SETUP@
+    fi
+
+    # Apart from Nodekit's inblob, only this role's workspace is writable.
+    # Global /tmp, logs and the other workspace are not bound; /tmp aliases
+    # the same workspace inode. NTPD never receives an attestation path.
     [ -d "$work" ] && [ ! -L "$work" ] || fail invalid-workspace
     owner=$(clean "$BOOT" stat -c '%u:%g:%a' "$work") || fail read-workspace-owner
     [ "$owner" = "$identity:$identity:700" ] || fail wrong-workspace-owner
-    must /bin/busybox-init mkdir -p "$sandbox$work"
-    mount_view --bind "$work" "$sandbox$work"
-    mount_view -o remount,bind,rw,nosuid,nodev,noexec none "$sandbox$work"
-    mount_view --bind "$work" "$sandbox/tmp"
-    mount_view -o remount,bind,rw,nosuid,nodev,noexec none "$sandbox/tmp"
-    mount_view -t proc -o ro,nosuid,nodev,noexec,hidepid=2 proc "$sandbox/proc"
+    proc_access=ro
+    if [ "$role" = ca ]; then
+        prepare_ca_workspaces
+        # Rootless namespace creation must write its own uid_map/gid_map.
+        proc_access=rw
+    else
+        must /bin/busybox-init mkdir -p "$sandbox$work"
+        mount_view --bind "$work" "$sandbox$work"
+        mount_view -o remount,bind,rw,nosuid,nodev,noexec none "$sandbox$work"
+        mount_view --bind "$work" "$sandbox/tmp"
+        mount_view -o remount,bind,rw,nosuid,nodev,noexec none "$sandbox/tmp"
+    fi
+    mount_view -t proc -o "$proc_access,nosuid,nodev,noexec,hidepid=2" proc "$sandbox/proc"
     [ -c /dev/null ] && [ ! -L /dev/null ] || fail invalid-null-device
     : > "$sandbox/dev/null" || fail create-null-target
     mount_view --bind /dev/null "$sandbox/dev/null"
@@ -499,6 +565,8 @@ prepare_filesystem() {
     prepare_descriptors
     open_preparation_fds
     cd "$sandbox" || fail change-root-directory
+    # The kernel mounted the ext4 RAM root. The common root is now movable in
+    # this private namespace; detach it before dropping credentials.
     must "$BOOT" pivot_root . oldroot
     cd / || fail change-working-directory
     must "$BOOT" umount -n -l /oldroot
@@ -508,10 +576,10 @@ prepare_filesystem() {
 }
 
 apply_identity() {
-    # This replaces the role child, not PID 1. Missing clock authority is fatal;
+    # This replaces the role child, not PID 1. Missing role capabilities are fatal;
     # no root fallback. The next invocation audits before fixed same-PID exec.
-    exec "$BOOT" env -i PATH=/bin:/sbin LC_ALL=C LANG=C TZ=UTC HOME="$work" TMPDIR="$work" \
-        "$LOADER" --inhibit-cache --library-path "$LIBRARIES" "$SETPRIV" \
+    exec "$BOOT" env -i PATH="$service_path" LC_ALL=C LANG=C TZ=UTC HOME="$service_home" TMPDIR="$service_tmp" \
+        "$SETPRIV" \
         --reuid="$identity" --regid="$identity" --clear-groups \
         --bounding-set="$caps" --inh-caps="$caps" --ambient-caps="$caps" \
         --securebits=+noroot,+noroot_locked,+keep_caps_locked,-no_setuid_fixup,-no_setuid_fixup_locked \
@@ -527,7 +595,7 @@ check_identity() {
     for mask in "$cap_inh" "$cap_prm" "$cap_eff" "$cap_bnd" "$cap_amb"; do
         [ "$mask" = "$cap_mask" ] || fail wrong-role-capabilities
     done
-    dump=$(clean "$LOADER" --inhibit-cache --library-path "$LIBRARIES" "$SETPRIV" --dump) || fail read-securebits
+    dump=$(clean "$SETPRIV" --dump) || fail read-securebits
     securebits_seen=0
     while IFS= read -r line; do
         case "$line" in
@@ -549,23 +617,31 @@ read_ntp_peer() {
 
 exec_service() {
     case "$role" in
-        nodekit) set -- /usr/bin/nodekit idle ;;
+        nodekit) set -- /usr/bin/nodekit ;;
+@APPLICATION_EXEC@
         ntpd)
             [ -f /etc/ntp.conf ] && [ ! -L /etc/ntp.conf ] || fail missing-ntp-policy
             read_ntp_peer < /etc/ntp.conf || fail invalid-ntp-peer
             set -- /usr/sbin/ntpd -n -p "$ntp"
             ;;
     esac
-    cd "$work" || fail change-service-directory
+    cd "$service_directory" || fail change-service-directory
     # No shell command string, daemonization, ntpd hook, or privilege fallback.
-    # Logging readers/TSM access remain deferred; seccomp is explicitly not applied.
+    # Kernel log reading remains deferred; seccomp is explicitly not applied.
     # The identity stage entered through env -i. Remove shell-maintained
     # exports and establish the final fixed environment before closing tools.
     unset PWD OLDPWD SHLVL _
-    export PATH=/bin:/sbin LC_ALL=C LANG=C TZ=UTC HOME="$work" TMPDIR="$work"
+    export PATH="$service_path" LC_ALL=C LANG=C TZ=UTC HOME="$service_home" TMPDIR="$service_tmp"
+    if [ "$role" = ca ]; then
+        export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+        export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    fi
     close_spare_fds
     preparation_fds=0
     check_extra_fds
+    # Preparation evidence, not application/attestation readiness. A failed
+    # exec still fails the role and the supervisor stops the guest.
+    printf 'init-role: prepared role=%s pid=%s uid=%s caps=%s nnp=1\n' "$role" "$$" "$identity" "$cap_mask"
     exec "$@"
     fail service-exec-returned
 }
@@ -586,11 +662,11 @@ case "$1" in
 esac
 role=$2
 case "$role" in
-    nodekit)
+    @APPLICATION_ROLE@)
         identity=10001
-        program=/usr/bin/nodekit
-        caps=-all
-        cap_mask=0000000000000000
+        program=/usr/bin/@APPLICATION_ROLE@
+        caps=-all,+net_bind_service
+        cap_mask=0000000000000400
         ;;
     ntpd)
         identity=10002
@@ -602,10 +678,25 @@ case "$role" in
 esac
 sandbox=/run/root-$role
 work=/run/$role
+service_directory=$work
+service_home=$work
+service_tmp=$work
+service_path=/bin:/sbin
+if [ "$role" = ca ]; then
+    service_directory=/workspace/nodekit
+    service_home=/tmp
+    service_tmp=/tmp
+    service_path=/usr/bin:/bin
+fi
 
 case "$stage" in
     outer)
         check_root
+        if [ "$role" = ca ]; then
+            printf '%s\n' "$$" > /sys/fs/cgroup/ca/cgroup.procs
+            ulimit -c 0 || fail core-limit
+            ulimit -n 8192 || fail descriptor-limit
+        fi
         exec 3<&-
         close_spare_fds
         check_extra_fds

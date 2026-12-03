@@ -1,8 +1,8 @@
 """Built inventories and isolated full role-preparation fixtures (DGL only).
 
 NODEKIT_TEST_INIT/DHCP name real BusyBox outputs. The optional role fixture runs
-inside a disposable, networkless container with explicitly limited setup caps.
-It extracts the real initramfs into /tmp, substitutes static read-only service
+inside a disposable, networkless namespace/container with limited setup caps.
+It extracts the verified ext4 image into /tmp, substitutes static read-only service
 probes, and uses a private regular file instead of host /dev/kmsg. It never runs
 ntpd, reads host kernel logs, mounts host-root paths, or changes system time.
 """
@@ -12,46 +12,25 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import stat
 import subprocess
 import tempfile
 import unittest
 
 INIT = os.environ.get("NODEKIT_TEST_INIT")
 DHCP = os.environ.get("NODEKIT_TEST_DHCP")
-IMAGE = os.environ.get("NODEKIT_TEST_INITRAMFS")
+IMAGE = os.environ.get("NODEKIT_TEST_INITRD")
 PROBE = os.environ.get("NODEKIT_TEST_SERVICE_PROBE")
 
 
 def extract_image(destination):
-    data = gzip.decompress(Path(IMAGE).read_bytes())
-    offset = 0
-    while True:
-        header = data[offset:offset + 110]
-        assert header[:6] == b"070701"
-        fields = [int(header[6 + 8*i:14 + 8*i], 16) for i in range(13)]
-        offset += 110
-        name = data[offset:offset + fields[11] - 1].decode().lstrip("/")
-        offset = (offset + fields[11] + 3) & ~3
-        content = data[offset:offset + fields[6]]
-        offset = (offset + fields[6] + 3) & ~3
-        if name == "TRAILER!!!":
-            break
-        assert name and ".." not in Path(name).parts
-        path = destination / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        mode = fields[1]
-        if stat.S_ISDIR(mode):
-            path.mkdir(exist_ok=True)
-            path.chmod(mode & 0o7777)
-        elif stat.S_ISREG(mode):
-            path.write_bytes(content)
-            path.chmod(mode & 0o7777)
-        elif stat.S_ISLNK(mode):
-            # The pinned kernel gen_init_cpio terminates link bodies with NUL.
-            assert content.endswith(b"\0") and b"\0" not in content[:-1]
-            path.symlink_to(content[:-1].decode())
-        # Device nodes are not reproduced. Only private null/kmsg fixtures below.
+    with tempfile.NamedTemporaryFile(suffix='.ext4') as image:
+        image.write(gzip.decompress(Path(IMAGE).read_bytes()))
+        image.flush()
+        subprocess.run(['/usr/sbin/debugfs', '-R', f'rdump / {destination}', image.name], check=True, capture_output=True)
+    assert (destination / 'init').is_file()
+    # Do not retain guest devices in a host fixture. Private null/kmsg below.
+    for name in ('null', 'console'):
+        (destination / 'dev' / name).unlink(missing_ok=True)
 
 
 @unittest.skipUnless(INIT and DHCP, "requires built INIT and DHCP BusyBox")
@@ -63,14 +42,14 @@ class BuiltInventories(unittest.TestCase):
         ]:
             result = subprocess.run([binary, "--list"], capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout.splitlines(), applets.split())
-        for applet in "env kill poweroff sleep stat tee mount umount ip unshare pivot_root mkfifo chown rmdir".split():
+        for applet in "env kill poweroff sleep stat tee mount umount ip unshare pivot_root switch_root cp rmdir mkfifo chown".split():
             result = subprocess.run([DHCP, applet, "--help"], capture_output=True, timeout=3)
             self.assertNotEqual(result.returncode, 0, applet)
 
 
 @unittest.skipUnless(IMAGE and PROBE and os.environ.get("NODEKIT_TEST_ROLE_ROOT") == "1", "opt-in disposable role-root container")
 class RoleRoots(unittest.TestCase):
-    def run_role(self, role, extra_fd=False):
+    def run_role(self, role, extra_fd=False, setpriv_mode=None):
         self.assertEqual(os.getuid(), 0)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "root"
@@ -91,6 +70,17 @@ class RoleRoots(unittest.TestCase):
             (root / "dev/null").touch(mode=0o666)
             (root / "dev/kmsg").write_bytes(b"private fixture; never host kmsg\n")
             (root / "dev/kmsg").chmod(0o600)
+            # Authorized projection fixture only: no configfs or real quote API.
+            slot = root / 'sys/kernel/config/tsm/report/nodekit'
+            slot.mkdir(parents=True, mode=0o750)
+            os.chown(slot, 0, 10001)
+            for name, content in [('inblob', b''), ('outblob', b'not a quote\n'), ('provider', b'tdx_guest\n'), ('generation', b'0\n')]:
+                path = slot / name
+                path.write_bytes(content)
+                os.chown(path, 0, 10001)
+                path.chmod(0o620 if name == 'inblob' else 0o440)
+            if setpriv_mode is not None:
+                (root / 'usr/bin/setpriv').chmod(setpriv_mode)
             for name, uid in [("nodekit", 10001), ("ntpd", 10002)]:
                 work = root / "run" / name
                 work.mkdir(mode=0o700)
@@ -128,6 +118,9 @@ class RoleRoots(unittest.TestCase):
                 if extra_fd:
                     self.assertEqual(code, 125, text)
                     self.assertIn("unexpected-inherited-fd", text)
+                elif setpriv_mode is not None:
+                    self.assertEqual(code, 125, text)
+                    self.assertIn('unsafe-preparation-fd', text)
                 else:
                     self.assertEqual(code, 0, text)
                     self.assertIn(f"PROBE {role} PID {process.pid} UID", text)
@@ -155,6 +148,9 @@ class RoleRoots(unittest.TestCase):
 
     def test_unknown_inheritable_fd_is_rejected_before_preparation(self):
         self.run_role("ntpd", extra_fd=True)
+
+    def test_setpriv_permissions_are_rejected_not_repaired(self):
+        self.run_role('ntpd', setpriv_mode=0o644)
 
 
 if __name__ == "__main__":

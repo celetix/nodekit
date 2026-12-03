@@ -1,22 +1,21 @@
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     io::Read,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 use super::{BuildContext, Component, Dependency, RecipeInput, SourceIdentity, check_config};
 use crate::{
     manifest::{NetworkProfile, SourcePins},
-    recipe,
     source::{self, capture, run, tool},
 };
 
 const CONFIG: &str = include_str!("../../config/kernel.config");
+// The producer fixes boot policy, not root contents. EFI packaging never rebuilds it.
+pub const CMDLINE: &str = "console=ttyS0 random.trust_cpu=on random.trust_bootloader=off initrd=/EFI/BOOT/initrd.gz root=/dev/ram0 rootfstype=ext4 rw init=/init";
 
 pub struct Kernel<'a>(pub &'a SourcePins, pub NetworkProfile);
 
@@ -25,32 +24,17 @@ impl Kernel<'_> {
         output.expect("kernel")?;
         output.read("bzImage")
     }
-
-    pub fn archive(output: &Dependency, spec: &Path, epoch: u64, destination: &Path) -> Result<()> {
-        output.expect("kernel")?;
-        let generator = output.file("gen_init_cpio")?;
-        run(tool(generator.to_str().context("non-UTF8 generator path")?)
-            .args(["-t", &epoch.to_string()])
-            .arg(spec)
-            .stdout(File::create_new(destination)?))
-    }
 }
 
 impl Component for Kernel<'_> {
     type Pins = SourcePins;
 
-    fn dependencies(pin: &SourcePins) -> Result<BTreeMap<String, String>> {
+    fn validate_pins(pin: &SourcePins) -> Result<()> {
         ensure!(
             pin.version.starts_with("6.18."),
             "the current kernel recipe supports the 6.18 LTS series only"
         );
-        recipe::require_exact(
-            &pin.dependencies,
-            // OpenSSL headers and pkg-config are supplied by the pinned image.
-            &["bc", "bison", "flex", "libelf-dev"],
-            "kernel dependencies",
-        )?;
-        Ok(pin.dependencies.clone())
+        Ok(())
     }
 
     fn implementation_inputs() -> Vec<RecipeInput> {
@@ -60,6 +44,7 @@ impl Component for Kernel<'_> {
                 include_bytes!("kernel.rs"),
             ),
             ("image/src/components/mod.rs", include_bytes!("mod.rs")),
+            ("image/src/efi.rs", include_bytes!("../efi.rs")),
         ]
     }
 
@@ -83,19 +68,13 @@ impl Component for Kernel<'_> {
             NetworkProfile::Static => CONFIG,
             NetworkProfile::Dhcp => concat!(
                 include_str!("../../config/kernel.config"),
-                "\n# DHCP/ARP sockets and dhcpcd PID-file flock; renewal stays in dhcpcd.\nCONFIG_PACKET=y\nCONFIG_FILE_LOCKING=y\n",
+                "\n# DHCP/ARP sockets and dhcpcd PID-file flock; renewal stays in dhcpcd.\nCONFIG_PACKET=y\nCONFIG_FILE_LOCKING=y\n"
             ),
         }
     }
 
     fn outputs(&self) -> &'static [&'static str] {
-        &[
-            "bzImage",
-            "vmlinux",
-            "System.map",
-            "config",
-            "gen_init_cpio",
-        ]
+        &["bzImage", "vmlinux", "System.map", "config"]
     }
 
     fn compile(&self, context: &BuildContext, work: &Path, staging: &Path) -> Result<u64> {
@@ -107,10 +86,17 @@ impl Component for Kernel<'_> {
             &format!("https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-{version}.tar.xz"),
             &format!("linux-{version}"),
         )?;
+        // With WRITE_MOUNTED=n, the RAM writer must really close before ext4
+        // claims the device. Upstream fput queues work until userspace resume.
+        let initrd = tree.join("init/do_mounts_rd.c");
+        fs::write(
+            &initrd,
+            finish_initrd_writes(&fs::read_to_string(&initrd)?)?,
+        )?;
         let output = work.join("build");
         fs::create_dir_all(&output)?;
         let builder = Builder {
-            config: self.config(),
+            config: self.config().into(),
             tree,
             output,
             compiler: context.compiler.clone(),
@@ -125,24 +111,6 @@ impl Component for Kernel<'_> {
             .into(),
         };
         builder.compile()?;
-        // Host-only archive writer from the same verified Linux source. This
-        // standalone upstream tool does not depend on a configured guest image.
-        fs::create_dir_all(builder.output.join("usr"))?;
-        run(tool(&format!("/usr/bin/{}", context.compiler))
-            .args([
-                "-O2",
-                "-Wall",
-                "-Werror",
-                "-Wmissing-prototypes",
-                "-Wstrict-prototypes",
-            ])
-            .arg(format!(
-                "-ffile-prefix-map={}=/usr/src/linux",
-                builder.tree.display()
-            ))
-            .arg(builder.tree.join("usr/gen_init_cpio.c"))
-            .arg("-o")
-            .arg(builder.output.join("usr/gen_init_cpio")))?;
         let release = capture(builder.make().args(["-s", "kernelrelease"]))?;
         ensure!(
             release.trim() == version,
@@ -153,14 +121,9 @@ impl Component for Kernel<'_> {
             ("vmlinux", "vmlinux"),
             ("System.map", "System.map"),
             ("config", ".config"),
-            ("gen_init_cpio", "usr/gen_init_cpio"),
         ] {
             fs::copy(builder.output.join(relative), staging.join(name))?;
         }
-        fs::set_permissions(
-            staging.join("gen_init_cpio"),
-            fs::Permissions::from_mode(0o755),
-        )?;
         Ok(epoch)
     }
 
@@ -170,28 +133,38 @@ impl Component for Kernel<'_> {
         let mut boot = [0u8; 0x238];
         File::open(root.join("bzImage"))?.read_exact(&mut boot)?;
         check_headers(&elf, &boot)?;
-        let generator = root.join("gen_init_cpio");
-        let header = fs::read(&generator)?;
+        let image = fs::read(root.join("bzImage"))?;
+        crate::efi::verify(&image, &image)?;
+        let config = fs::read_to_string(root.join("config"))?;
+        check_config(self.config(), &config)?;
         ensure!(
-            header.starts_with(b"\x7fELF\x02\x01"),
-            "invalid host initramfs generator"
+            super::config_values(&config)?["CONFIG_CMDLINE"] == format!("\"{CMDLINE}\""),
+            "kernel boot policy mismatch"
         );
-        ensure!(
-            fs::metadata(&generator)?.permissions().mode() & 0o7777 == 0o755,
-            "invalid generator mode"
-        );
-        check_config(self.config(), &fs::read_to_string(root.join("config"))?)?;
         let map = fs::read_to_string(root.join("System.map"))?;
-        ensure!(
-            map.lines().any(|line| line.ends_with(" _text")),
-            "invalid System.map"
-        );
+        for symbol in ["_text", "initrd_load", "rd_load_image", "ext4_fill_super"] {
+            ensure!(
+                map.lines()
+                    .any(|line| line.ends_with(&format!(" {symbol}"))),
+                "missing kernel symbol: {symbol}"
+            );
+        }
         Ok(())
     }
 }
 
+fn finish_initrd_writes(source: &str) -> Result<String> {
+    let before = "\tfput(out_file);\nout:\n";
+    ensure!(
+        source.matches(before).count() == 1,
+        "initrd close site changed upstream"
+    );
+    Ok(source.replacen(before,
+        "\tfput(out_file);\n\t/* Finish the RAM writer before a filesystem claims the device. */\n\tinit_flush_fput();\nout:\n", 1))
+}
+
 struct Builder {
-    config: &'static str,
+    config: String,
     tree: PathBuf,
     output: PathBuf,
     compiler: String,
@@ -205,30 +178,27 @@ impl Builder {
         command.arg("-C").arg(&self.tree)
             .arg(format!("O={}", self.output.display()))
             .arg("ARCH=x86")
-            .arg(format!("CC=/usr/bin/{}", self.compiler))
-            .arg(format!("HOSTCC=/usr/bin/{}", self.compiler))
+            .arg(format!("CC={}", self.compiler))
+            .arg(format!("HOSTCC={}", self.compiler))
             .arg("LOCALVERSION=")
             .arg(format!("KCFLAGS=-ffile-prefix-map={}=/usr/src/linux -ffile-prefix-map={}=/usr/src/linux-build", self.tree.display(), self.output.display()))
-            .env("KCONFIG_WARN_UNKNOWN_SYMBOLS", "1")
-            .env("KCONFIG_WERROR", "1")
-            .env("KBUILD_BUILD_USER", "nodekit")
-            .env("KBUILD_BUILD_HOST", "image")
-            .env("KBUILD_BUILD_VERSION", "1")
-            .env("KBUILD_BUILD_TIMESTAMP", &self.timestamp)
+            .env("KCONFIG_WARN_UNKNOWN_SYMBOLS", "1").env("KCONFIG_WERROR", "1")
+            .env("KBUILD_BUILD_USER", "nodekit").env("KBUILD_BUILD_HOST", "image")
+            .env("KBUILD_BUILD_VERSION", "1").env("KBUILD_BUILD_TIMESTAMP", &self.timestamp)
             .env("SOURCE_DATE_EPOCH", self.epoch.to_string());
         command
     }
 
     fn compile(&self) -> Result<()> {
         let seed = self.output.join("nodekit.config");
-        fs::write(&seed, self.config)?;
+        fs::write(&seed, &self.config)?;
         run(self
             .make()
             .env("KCONFIG_ALLCONFIG", &seed)
             .arg("allnoconfig"))?;
         run(self.make().arg("olddefconfig"))?;
         check_config(
-            self.config,
+            &self.config,
             &fs::read_to_string(self.output.join(".config"))?,
         )?;
         let jobs = std::thread::available_parallelism()?.get();
@@ -238,7 +208,7 @@ impl Builder {
         );
         run(self.make().arg(format!("-j{jobs}")).arg("bzImage"))?;
         check_config(
-            self.config,
+            &self.config,
             &fs::read_to_string(self.output.join(".config"))?,
         )?;
         Ok(())
@@ -262,6 +232,37 @@ fn check_headers(elf: &[u8; 64], boot: &[u8; 0x238]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_ext4_root_has_fixed_policy_without_a_root_payload() {
+        let values = super::super::config_values(CONFIG).unwrap();
+        assert_eq!(values["CONFIG_CMDLINE"], format!("\"{CMDLINE}\""));
+        assert_eq!(values["CONFIG_INITRAMFS_SOURCE"], "\"\"");
+        assert_eq!(values["CONFIG_CMDLINE_OVERRIDE"], "y");
+        assert_eq!(values["CONFIG_BLK_DEV_RAM_SIZE"], "262144");
+        assert_eq!(values["CONFIG_USER_NS"], "y");
+        assert_eq!(values["CONFIG_TUN"], "y");
+        assert_eq!(values["CONFIG_UNIX98_PTYS"], "y");
+        // Pinned OpenSSL's UDP fixture requires AF_INET6 socket creation even
+        // when an isolated builder has no IPv6 uplink. Do not skip its tests.
+        assert_eq!(values["CONFIG_IPV6"], "y");
+        assert_eq!(values["CONFIG_IPV6_SIT"], "n");
+        assert_eq!(values["CONFIG_IPV6_TUNNEL"], "n");
+        assert_eq!(values["CONFIG_SWAP"], "n");
+        assert_eq!(values["CONFIG_EXT4_FS"], "y");
+        assert!(!CONFIG.contains("CONFIG_INITRAMFS_FORCE=y"));
+    }
+
+    #[test]
+    fn initrd_close_barrier_is_exact_and_does_not_relax_write_protection() {
+        let site = "\tfput(out_file);\nout:\n";
+        let patched = finish_initrd_writes(site).unwrap();
+        assert!(patched.contains("fput(out_file);\n\t/* Finish the RAM writer before a filesystem claims the device. */\n\tinit_flush_fput();\nout:"));
+        for changed in ["unrecognized source", &site.repeat(2), &patched] {
+            assert!(finish_initrd_writes(changed).is_err());
+        }
+        assert!(CONFIG.contains("CONFIG_BLK_DEV_WRITE_MOUNTED=n"));
+    }
 
     #[test]
     fn rejects_non_kernel_binaries() {

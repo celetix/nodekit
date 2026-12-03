@@ -5,15 +5,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     components::{EnvironmentCheck, EnvironmentReport, RecipeInput, Requirements},
-    manifest::BuildPins,
+    manifest::{BuildPins, PackagePin},
 };
 
-pub const PLATFORM: &str = "linux/amd64";
+pub const PLATFORM: &str = "x86_64-linux";
 pub const RUST_HOST: &str = "x86_64-unknown-linux-gnu";
 
-// Compiler selection is implementation policy; its bytes/version are bound by
-// the buildpack image digest. No ambient cc, newest-version choice or fallback.
-pub const COMPILER: &str = "gcc-14";
+// Executable contract of the current GCC/glibc build recipes, not a package pin.
+pub const COMPILER: &str = "gcc";
 
 // Only common build infrastructure. Producers declare their own code/configs
 // through Component; never scan ambient checkout files or maintain their list here.
@@ -21,12 +20,50 @@ const COMMON_INPUTS: &[RecipeInput] = &[
     ("Cargo.toml", include_bytes!("../../Cargo.toml")),
     ("Cargo.lock", include_bytes!("../../Cargo.lock")),
     ("image/Cargo.toml", include_bytes!("../Cargo.toml")),
-    ("image/Dockerfile", include_bytes!("../Dockerfile")),
-    ("image/src/apt.rs", include_bytes!("apt.rs")),
+    (
+        "image/src/nix/renderer.rs",
+        include_bytes!("nix/renderer.rs"),
+    ),
+    ("image/src/nix.rs", include_bytes!("nix.rs")),
+    (
+        "image/src/nix/discovery.rs",
+        include_bytes!("nix/discovery.rs"),
+    ),
     ("image/src/main.rs", include_bytes!("main.rs")),
+    ("image/src/target.rs", include_bytes!("target.rs")),
+    ("image/src/build.rs", include_bytes!("build.rs")),
+    ("image/src/cache.rs", include_bytes!("cache.rs")),
+    ("image/src/verify.rs", include_bytes!("verify.rs")),
+    (
+        "image/src/providers/mod.rs",
+        include_bytes!("providers/mod.rs"),
+    ),
+    (
+        "crates/attestation/Cargo.toml",
+        include_bytes!("../../crates/attestation/Cargo.toml"),
+    ),
+    (
+        "crates/attestation/src/lib.rs",
+        include_bytes!("../../crates/attestation/src/lib.rs"),
+    ),
+    (
+        "crates/attestation/src/tdx/mod.rs",
+        include_bytes!("../../crates/attestation/src/tdx/mod.rs"),
+    ),
+    (
+        "crates/attestation/src/tdx/mrtd.rs",
+        include_bytes!("../../crates/attestation/src/tdx/mrtd.rs"),
+    ),
+    (
+        "crates/attestation/src/tdx/rtmr.rs",
+        include_bytes!("../../crates/attestation/src/tdx/rtmr.rs"),
+    ),
+    (
+        "crates/attestation/src/snp.rs",
+        include_bytes!("../../crates/attestation/src/snp.rs"),
+    ),
     ("image/src/manifest.rs", include_bytes!("manifest.rs")),
     ("image/src/recipe.rs", include_bytes!("recipe.rs")),
-    ("image/src/docker.rs", include_bytes!("docker.rs")),
     ("image/src/environment.rs", include_bytes!("environment.rs")),
     (
         "image/src/components/mod.rs",
@@ -36,24 +73,17 @@ const COMMON_INPUTS: &[RecipeInput] = &[
 ];
 
 pub struct Recipe {
-    pub base_image: String,
     pub compiler: String,
-    pub dependencies: BTreeMap<String, String>,
+    pub packages: Vec<PackagePin>,
     pub sources: Sources,
     environment_checks: Vec<EnvironmentCheck>,
 }
 
 impl Recipe {
     pub fn resolve(build: &BuildPins, requirements: &[Requirements]) -> Result<Self> {
-        let mut dependencies = BTreeMap::new();
-        for requirement in requirements {
-            merge(&mut dependencies, &requirement.dependencies)?;
-        }
-
         Ok(Self {
-            base_image: format!("buildpack-deps@sha256:{}", build.image.sha256),
             compiler: COMPILER.to_owned(),
-            dependencies,
+            packages: build.packages.clone(),
             sources: Sources::new(requirements)?,
             environment_checks: requirements.iter().map(|r| r.check_environment).collect(),
         })
@@ -62,7 +92,9 @@ impl Recipe {
     pub fn check_components(&self) -> Result<EnvironmentReport> {
         let mut reports = BTreeMap::new();
         for check in &self.environment_checks {
-            for (name, report) in check(&self.compiler)? {
+            let compiler = crate::environment::inventory()
+                .map_or(self.compiler.as_str(), |tools| tools.tools["gcc"].as_str());
+            for (name, report) in check(compiler)? {
                 ensure!(
                     reports.insert(name, report).is_none(),
                     "duplicate environment report: {name}"
@@ -74,10 +106,11 @@ impl Recipe {
 
     pub fn dependency_list(&self) -> String {
         let mut list = String::new();
-        for (name, version) in &self.dependencies {
-            list.push_str(name);
-            list.push('=');
-            list.push_str(version);
+        for package in &self.packages {
+            list.push_str(package.attribute());
+            if package.static_link() {
+                list.push_str(";linkage=static");
+            }
             list.push('\n');
         }
 
@@ -95,6 +128,7 @@ impl Sources {
         let mut files = BTreeMap::new();
         for &(name, bytes) in COMMON_INPUTS
             .iter()
+            .chain(crate::providers::implementation_inputs())
             .chain(requirements.iter().flat_map(|r| &r.inputs))
         {
             ensure!(
@@ -125,6 +159,18 @@ impl Sources {
             ensure!(
                 actual == *expected,
                 "recipe source changed: {name}; rebuild the image launcher"
+            );
+        }
+        Ok(())
+    }
+
+    /// The image executable must retain the same declared recipe bytes it will
+    /// later require from a verification workspace. This does not run the tool.
+    pub fn verify_embedded(&self, binary: &[u8]) -> Result<()> {
+        for (name, bytes) in &self.files {
+            ensure!(
+                !bytes.is_empty() && binary.windows(bytes.len()).any(|part| part == *bytes),
+                "image executable is missing declared recipe input: {name}"
             );
         }
         Ok(())
@@ -180,42 +226,6 @@ pub fn hash_field(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-pub fn require_exact(
-    pins: &BTreeMap<String, String>,
-    required: &[&str],
-    scope: &str,
-) -> Result<()> {
-    for name in required {
-        ensure!(
-            pins.contains_key(*name),
-            "missing {scope} version pin: {name}"
-        );
-    }
-    for name in pins.keys() {
-        ensure!(
-            required.contains(&name.as_str()),
-            "recipe does not use {scope} dependency: {name}"
-        );
-    }
-
-    Ok(())
-}
-
-fn merge(into: &mut BTreeMap<String, String>, pins: &BTreeMap<String, String>) -> Result<()> {
-    for (name, version) in pins {
-        if let Some(existing) = into.get(name) {
-            ensure!(
-                existing == version,
-                "conflicting dependency versions: {name}"
-            );
-        } else {
-            into.insert(name.clone(), version.clone());
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,137 +234,52 @@ mod tests {
     const INPUT: &[u8] = include_bytes!("../../manifest.toml");
 
     #[test]
-    fn dependency_scopes_resolve_only_image_additions() {
-        let manifest = Manifest::parse(INPUT).unwrap();
-        let recipe = prepare(&manifest).unwrap();
-        let mut expected = BTreeMap::new();
-        for pins in [
-            &manifest.components.kernel.dependencies,
-            &manifest.components.busybox.dependencies,
-            &manifest.assembly.dependencies,
-        ] {
-            merge(&mut expected, pins).unwrap();
-        }
-        assert_eq!(recipe.dependencies, expected);
-        assert_eq!(recipe.dependencies.len(), 9);
-        assert!(manifest.components.busybox.dependencies.is_empty());
-        assert!(!recipe.dependencies.contains_key("musl"));
-        assert!(!recipe.dependencies.contains_key("glibc"));
-        assert_eq!(recipe.dependencies["fdisk"], "2.41.5-0+deb13u1");
-        for package in ["musl-dev", "musl-tools", "libelf", "devmapper"] {
-            assert!(!recipe.dependencies.contains_key(package));
-        }
-        assert_eq!(recipe.compiler, "gcc-14");
-        let list = recipe.dependency_list();
-        let names = list
-            .lines()
-            .map(|line| line.split_once('=').unwrap().0)
-            .collect::<Vec<_>>();
-        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
-    }
-
-    #[test]
-    fn assembly_tools_are_exact_pins_not_guest_packages_or_recipe_selectors() {
+    fn packages_are_preserved_in_order_without_component_requirements() {
         let mut manifest = Manifest::parse(INPUT).unwrap();
-        let dependencies = &prepare(&manifest).unwrap().dependencies;
-        for package in [
-            "fdisk",
-            "dosfstools",
-            "mtools",
-            "systemd-boot-efi",
-            "systemd-ukify",
-        ] {
-            assert!(dependencies.contains_key(package));
-        }
-        manifest.assembly.dependencies.remove("fdisk");
-        assert!(prepare(&manifest).is_err());
-        let mut manifest = Manifest::parse(INPUT).unwrap();
-        manifest
-            .assembly
-            .dependencies
-            .insert("unused-tool".into(), "1.0".into());
-        assert!(prepare(&manifest).is_err());
-    }
-
-    #[test]
-    fn image_binds_compiler_without_duplicate_package_pins_or_selectors() {
-        let manifest = Manifest::parse(INPUT).unwrap();
-        let recipe = prepare(&manifest).unwrap();
-        assert_eq!(recipe.compiler, COMPILER);
         assert_eq!(
-            recipe.base_image,
-            format!("buildpack-deps@sha256:{}", manifest.build.image.sha256)
+            prepare(&manifest).unwrap().packages,
+            manifest.build.packages
         );
-        for extra in [
-            "[build.packages]\ngcc-14 = \"14.2.0-19\"\n",
-            "[build.base]\nsha256 = \"old\"\n",
+        // Removal is not a recipe-layer dependency error. The actual build
+        // system/linker must diagnose missing libraries; no auto-reinsertion.
+        manifest
+            .build
+            .packages
+            .retain(|p| p.attribute() != "libcap_ng");
+        manifest
+            .build
+            .packages
+            .push(PackagePin::Attribute("hello".into()));
+        let recipe = prepare(&manifest).unwrap();
+        assert_eq!(recipe.packages, manifest.build.packages);
+        assert!(!recipe.packages.iter().any(|p| p.attribute() == "libcap_ng"));
+        assert_eq!(recipe.packages.last().unwrap().attribute(), "hello");
+        assert_eq!(recipe.compiler, COMPILER);
+    }
+
+    #[test]
+    fn components_do_not_accept_package_role_tables() {
+        for scope in [
+            "assembly",
+            "components.kernel",
+            "components.busybox",
+            "components.setpriv",
         ] {
-            assert!(
-                Manifest::parse(
-                    format!("{}{extra}", std::str::from_utf8(INPUT).unwrap()).as_bytes()
-                )
-                .is_err()
+            let text = format!(
+                "{}\n[{scope}.dependencies]\nextra = '1'\n",
+                std::str::from_utf8(INPUT).unwrap()
             );
+            assert!(Manifest::parse(text.as_bytes()).is_err());
         }
     }
 
     #[test]
-    fn recipes_own_dependencies_not_manifest_package_additions() {
-        let mut manifest = Manifest::parse(INPUT).unwrap();
-        manifest
-            .components
-            .kernel
-            .dependencies
-            .insert("openssh-server".into(), "1".into());
-        assert!(prepare(&manifest).is_err());
-        let mut manifest = Manifest::parse(INPUT).unwrap();
-        let pin = manifest
-            .components
-            .kernel
-            .dependencies
-            .remove("bc")
-            .unwrap();
-        manifest
-            .components
-            .busybox
-            .dependencies
-            .insert("bc".into(), pin);
-        assert!(prepare(&manifest).is_err());
-    }
-
-    #[test]
-    fn conflicting_versions_never_choose_a_newest_winner() {
-        let mut merged = BTreeMap::from([("shared".into(), "1".into())]);
-        merge(
-            &mut merged,
-            &BTreeMap::from([("shared".into(), "1".into())]),
-        )
-        .unwrap();
-        assert!(
-            merge(
-                &mut merged,
-                &BTreeMap::from([("shared".into(), "2".into())])
-            )
-            .is_err()
-        );
-        assert_eq!(merged["shared"], "1");
-        let mut manifest = Manifest::parse(INPUT).unwrap();
-        manifest
-            .assembly
-            .dependencies
-            .insert("libssl-dev".into(), "3.5.6-1".into());
-        assert!(prepare(&manifest).is_err());
-    }
-
-    #[test]
-    fn live_sources_retain_signature_and_expiry_checks() {
-        let sources = crate::apt::sources();
-        assert_eq!(sources.matches("Signed-By:").count(), 2);
-        assert!(sources.contains("trixie-security"));
-        assert!(sources.contains("deb.debian.org"));
-        assert!(!sources.contains("snapshot"));
-        assert!(!sources.contains("trusted=yes"));
-        assert!(!sources.contains("Check-Valid-Until: no"));
+    fn nix_definition_is_part_of_the_verified_source_receipt() {
+        let sources = prepare(&Manifest::parse(INPUT).unwrap()).unwrap().sources;
+        assert!(!sources.files.contains_key("image/environment.nix"));
+        assert!(sources.files.contains_key("image/src/nix/renderer.rs"));
+        assert!(sources.files.contains_key("image/src/nix.rs"));
+        assert!(!sources.files.contains_key("image/Dockerfile"));
     }
 
     #[test]
@@ -365,7 +290,12 @@ mod tests {
         let staged = tempfile::tempdir().unwrap();
         sources.stage(staged.path()).unwrap();
         sources.verify(staged.path()).unwrap();
-        assert_eq!(sources.files.len(), 29);
+        assert_eq!(sources.files.len(), 55);
+        assert!(sources.files.contains_key("image/src/target.rs"));
+        assert!(sources.files.contains_key("image/src/nix/discovery.rs"));
+        assert!(sources.files.contains_key("src/providers/gcp/expected.rs"));
+        assert!(sources.files.contains_key("image/src/verify.rs"));
+        assert!(sources.files.contains_key("image/src/cache.rs"));
         for variant in ["init", "dhcp", "ntpd"] {
             assert!(
                 sources
@@ -379,7 +309,7 @@ mod tests {
                 .keys()
                 .any(|path| path.contains("runtime.config") || path.contains("dhcp-tools.config"))
         );
-        for name in ["mod", "busybox", "init", "kernel", "nodekit"] {
+        for name in ["mod", "busybox", "init", "kernel", "nodekit", "setpriv"] {
             let path = format!("image/src/components/{name}.rs");
             assert_eq!(
                 fs::read(staged.path().join(&path)).unwrap(),
@@ -397,6 +327,19 @@ mod tests {
             assert!(root.join("image/src/assembly.rs").is_file());
             assert!(!root.join("image/src/components/assembly.rs").exists());
             assert!(!root.join("image/src/components/kconfig.rs").exists());
+            assert!(root.join("image/src/providers/gcp/mod.rs").is_file());
+            assert!(root.join("image/src/providers/gcp/boot.rs").is_file());
+            assert!(root.join("image/src/providers/gcp/acpi.rs").is_file());
+            assert!(root.join("image/src/providers/gcp/aml.rs").is_file());
+            assert!(root.join("image/src/providers/gcp/binding.rs").is_file());
+            assert!(root.join("image/src/providers/gcp/event_log.rs").is_file());
+            assert!(root.join("src/providers/gcp.rs").is_file());
+            assert!(
+                !root
+                    .join("image/src/providers/gcp/configuration.rs")
+                    .exists()
+            );
+            assert!(!root.join("image/src/gcp_uefi.rs").exists());
         }
     }
 
@@ -430,7 +373,6 @@ mod tests {
 
     fn declaration(inputs: Vec<RecipeInput>) -> Requirements {
         Requirements {
-            dependencies: BTreeMap::new(),
             inputs,
             check_environment: |_| Ok(BTreeMap::new()),
         }
@@ -471,7 +413,7 @@ mod tests {
         requirement.check_environment =
             |compiler| Ok(BTreeMap::from([("fixture", compiler.to_owned())]));
         let recipe = Recipe::resolve(&manifest.build, &[requirement]).unwrap();
-        assert_eq!(recipe.check_components().unwrap()["fixture"], "gcc-14");
+        assert_eq!(recipe.check_components().unwrap()["fixture"], "gcc");
         let mut recipe = recipe;
         recipe.environment_checks.push(recipe.environment_checks[0]);
         assert!(recipe.check_components().is_err());

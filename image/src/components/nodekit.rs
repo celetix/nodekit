@@ -12,10 +12,13 @@ use sha2::{Digest, Sha256};
 use super::{BuildContext, Component, Dependency, Payload, RecipeInput, SourceIdentity};
 use crate::{
     elf, recipe,
-    source::{capture, run, tool},
+    source::{run, tool},
 };
 
-const CONFIG: &str = "target=x86_64-unknown-linux-gnu\nprofile=release\nlink=glibc-static-pie\ncrt-static=true\nrelocation-model=pic\nlink-self-contained=no\nlinker-features=-lld\nsource-date-epoch=0\nstrip=symbols\n";
+// Temporary fixture value, not a verified repository revision or an approval.
+pub const TEST_REVISION: &str = "00000000";
+
+const CONFIG: &str = "embedded-inputs=manifest,provider,revision\ntarget=x86_64-unknown-linux-gnu\nprofile=release\nattestation-modules=tdx,snp\nattestation-selection=concrete-types\nlink=glibc-static-pie\ncrt-static=true\nrelocation-model=pic\nlink-self-contained=no\nlinker-features=-lld\nopenssl=environment-static\nsource-date-epoch=0\nstrip=symbols\n";
 
 // Rust's GNU target selects static PIE for crt-static + PIC. Use the selected
 // system GCC/binutils/glibc rather than Rust-provided C objects or a bundled LLD.
@@ -26,26 +29,89 @@ pub const TARGET_FLAGS: &[&str] = &[
     "-Clinker-features=-lld",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    Node,
+    Ca,
+    Image,
+}
+
+impl Program {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Node => "nodekit",
+            Self::Ca => "ca",
+            Self::Image => "image",
+        }
+    }
+
+    fn package(self) -> &'static str {
+        match self {
+            Self::Node | Self::Ca => "nodekit",
+            Self::Image => "image",
+        }
+    }
+}
+
+const IMAGE_CONFIG: &str = "embedded-inputs=declared-image-recipe\ntarget=x86_64-unknown-linux-gnu\nprofile=release\nlink=glibc-static-pie\ncrt-static=true\nrelocation-model=pic\nlink-self-contained=no\nlinker-features=-lld\nopenssl=environment-static\nsource-date-epoch=0\nstrip=symbols\n";
+
+#[derive(Clone)]
 pub struct Nodekit {
+    program: Program,
+    builder_sources: Option<recipe::Sources>,
     files: BTreeMap<String, Vec<u8>>,
     version: String,
     hash: String,
+    provider: String,
+    revision: String,
 }
 
 impl Nodekit {
     pub fn payload(output: &Dependency) -> Result<Payload<'_>> {
-        output.expect("nodekit")?;
-        check_payload_layout(&output.root().join("payload"))?;
+        Self::program_payload(output, Program::Node)
+    }
+
+    pub fn program_payload(output: &Dependency, program: Program) -> Result<Payload<'_>> {
+        output.expect(program.name())?;
+        check_program_layout(&output.root().join("payload"), program)?;
         Ok(output.payload("payload/"))
     }
 
-    pub fn load(root: &Path) -> Result<Self> {
+    /// Select a concrete workspace executable, binding every builder-side input
+    /// used by CA's discovery module or by the image executable itself.
+    pub fn select(mut self, program: Program, sources: &recipe::Sources) -> Self {
+        self.program = program;
+        self.builder_sources = (program != Program::Node).then(|| sources.clone());
+        if program == Program::Image {
+            self.version = env!("CARGO_PKG_VERSION").into();
+        }
+        self
+    }
+
+    pub fn load(root: &Path, provider: &str, revision: &str) -> Result<Self> {
+        ensure!(
+            !provider.is_empty()
+                && provider.len() <= 64
+                && provider
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
+            "invalid build provider identifier"
+        );
+        ensure!(
+            revision == TEST_REVISION
+                || (revision.len() == 40
+                    && revision
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))),
+            "build revision must be a full repository commit or the explicit test placeholder"
+        );
+
         ensure!(
             fs::symlink_metadata(root.join("src"))?.is_dir(),
             "runtime source root must be a real directory"
         );
         let mut files = BTreeMap::new();
-        for name in ["Cargo.toml", "Cargo.lock"] {
+        for name in ["Cargo.toml", "Cargo.lock", "manifest.toml"] {
             let path = root.join(name);
             ensure!(
                 fs::symlink_metadata(&path)?.is_file(),
@@ -65,6 +131,7 @@ impl Nodekit {
                         "Cargo.toml"
                             | "Cargo.lock"
                             | "src"
+                            | "crates"
                             | "image"
                             | "tests"
                             | "target"
@@ -79,6 +146,7 @@ impl Nodekit {
             );
         }
         snapshot_tree(root, &root.join("src"), &mut files)?;
+        snapshot_attestation(root, &mut files)?;
         let package: toml::Value = toml::from_str(std::str::from_utf8(&files["Cargo.toml"])?)?;
         let package = package
             .get("package")
@@ -94,28 +162,105 @@ impl Nodekit {
             .to_owned();
         let hash = snapshot_hash(&files);
         Ok(Self {
+            program: Program::Node,
+            builder_sources: None,
             files,
             version,
             hash,
+            provider: provider.into(),
+            revision: revision.into(),
         })
+    }
+
+    /// Apply exact candidate recipe bytes to a captured local source tree.
+    /// Parsing a manifest does not authorize its package/overlay source pins.
+    pub fn with_manifest(mut self, manifest: &[u8]) -> Result<Self> {
+        ensure!(manifest.len() <= 64 * 1024, "manifest exceeds limit");
+        crate::manifest::Manifest::parse(manifest)?;
+        self.files.insert("manifest.toml".into(), manifest.to_vec());
+        self.hash = snapshot_hash(&self.files);
+        Ok(self)
     }
 
     pub fn source_hash(&self) -> &str {
         &self.hash
     }
 
+    pub fn check_manifest(&self, expected: &[u8]) -> Result<()> {
+        ensure!(
+            !expected.is_empty() && self.files["manifest.toml"] == expected,
+            "manifest changed while capturing runtime sources"
+        );
+        Ok(())
+    }
+
+    fn input_hash(&self) -> String {
+        let mut hash = Sha256::new();
+        recipe::hash_field(&mut hash, b"nodekit:executable-inputs:v2");
+        recipe::hash_field(&mut hash, self.program.name().as_bytes());
+        if let Some(sources) = &self.builder_sources {
+            recipe::hash_field(&mut hash, sources.hash().as_bytes());
+        }
+        recipe::hash_field(&mut hash, self.hash.as_bytes());
+        recipe::hash_field(&mut hash, self.provider.as_bytes());
+        recipe::hash_field(&mut hash, self.revision.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
+    fn compile_environment(&self, command: &mut std::process::Command) {
+        command
+            .env("NODEKIT_PROVIDER", &self.provider)
+            .env("NODEKIT_REVISION", &self.revision);
+    }
+
+    fn verify_embedded(&self, bytes: &[u8]) -> Result<()> {
+        [
+            ("manifest", self.files["manifest.toml"].as_slice()),
+            ("provider", self.provider.as_bytes()),
+            ("revision", self.revision.as_bytes()),
+        ]
+        .into_iter()
+        .try_for_each(|(name, value)| {
+            ensure!(
+                !value.is_empty() && bytes.windows(value.len()).any(|window| window == value),
+                "compiled runtime is missing embedded {name}"
+            );
+            Ok(())
+        })
+    }
+
+    pub fn stage(&self, root: &Path, sources: &recipe::Sources) -> Result<()> {
+        sources.stage(root)?;
+        for (name, bytes) in &self.files {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().context("missing workspace parent")?)?;
+            fs::write(path, bytes)?;
+        }
+        Ok(())
+    }
+
     fn source_record(&self) -> Result<String> {
         #[derive(Serialize)]
         struct Record<'a> {
             kind: &'static str,
+            program: &'static str,
+            builder_sha256: Option<String>,
             version: &'a str,
-            sha256: &'a str,
+            sha256: String,
+            workspace_sha256: &'a str,
+            provider: &'a str,
+            revision: &'a str,
             files: BTreeMap<&'a str, String>,
         }
         Ok(toml::to_string_pretty(&Record {
             kind: "workspace",
+            program: self.program.name(),
+            builder_sha256: self.builder_sources.as_ref().map(recipe::Sources::hash),
             version: &self.version,
-            sha256: &self.hash,
+            sha256: self.input_hash(),
+            workspace_sha256: &self.hash,
+            provider: &self.provider,
+            revision: &self.revision,
             files: self
                 .files
                 .iter()
@@ -128,10 +273,6 @@ impl Nodekit {
 impl Component for Nodekit {
     type Pins = ();
 
-    fn dependencies((): &()) -> Result<BTreeMap<String, String>> {
-        Ok(BTreeMap::new())
-    }
-
     fn implementation_inputs() -> Vec<RecipeInput> {
         vec![
             (
@@ -143,15 +284,18 @@ impl Component for Nodekit {
     }
 
     fn name(&self) -> &'static str {
-        "nodekit"
+        self.program.name()
     }
 
     fn source(&self) -> SourceIdentity {
-        SourceIdentity::workspace(self.version.clone(), self.hash.clone())
+        SourceIdentity::workspace(self.version.clone(), self.input_hash())
     }
 
     fn config(&self) -> &'static str {
-        CONFIG
+        match self.program {
+            Program::Node | Program::Ca => CONFIG,
+            Program::Image => IMAGE_CONFIG,
+        }
     }
 
     fn outputs(&self) -> &'static [&'static str] {
@@ -164,38 +308,66 @@ impl Component for Nodekit {
             fs::remove_dir_all(&workspace)?;
         }
         fs::create_dir(&workspace)?;
-        // Cargo resolves every workspace member, but only compiles -p nodekit.
-        // Copy the checked builder sources for valid workspace metadata; never
-        // run cargo from inside an image build.rs or share its target directory.
-        context.sources.stage(&workspace)?;
-        for (name, bytes) in &self.files {
-            let path = workspace.join(name);
-            fs::create_dir_all(path.parent().context("missing workspace parent")?)?;
-            fs::write(path, bytes)?;
+        // Compile exactly the selected executable. In particular, compiling image
+        // must not execute its image pipeline or share the launcher's target dir.
+        if let Some(sources) = &self.builder_sources {
+            ensure!(
+                sources.hash() == context.sources.hash(),
+                "builder source selection changed"
+            );
         }
+        self.stage(&workspace, &context.sources)?;
         let cargo = work.join("cargo");
+        fs::create_dir_all(&cargo)?;
+        fs::copy(
+            context.state.join("vendor-config.toml"),
+            cargo.join("config.toml"),
+        )?;
         let target = work.join("target");
-        let flags = rustflags(&workspace, &cargo);
-        run(tool("/opt/rust/bin/cargo")
+        let native_flags = format!(
+            "-ffile-prefix-map={}=/usr/src/nodekit-build -ffile-prefix-map={}=/usr/src/nodekit -ffile-prefix-map={}=/usr/src/vendor",
+            work.display(),
+            workspace.display(),
+            context.state.join("vendor").display()
+        );
+        let mut command = tool("cargo");
+        self.compile_environment(&mut command);
+        run(command
             .args([
                 "build",
-                "--locked",
+                "--frozen",
                 "--release",
                 "--package",
-                "nodekit",
+                self.program.package(),
+                "--bin",
+                self.program.name(),
                 "--target",
                 recipe::RUST_HOST,
             ])
             .arg("--target-dir")
             .arg(&target)
             .current_dir(&workspace)
-            .env("PATH", "/opt/rust/bin:/usr/bin:/bin")
-            .env("RUSTC", "/opt/rust/bin/rustc")
+            .env("RUSTC", &crate::environment::inventory()?.tools["rustc"])
             .env("CARGO_HOME", &cargo)
-            .env("CARGO_ENCODED_RUSTFLAGS", flags)
+            .env(
+                "CARGO_ENCODED_RUSTFLAGS",
+                format!(
+                    "--remap-path-prefix={}=/usr/src/nodekit-build\x1f{}\x1f--remap-path-prefix={}=/usr/src/vendor",
+                    work.display(),
+                    rustflags(&workspace, &cargo),
+                    context.state.join("vendor").display()
+                ),
+            )
+            .env("CC", &context.compiler)
+            .env("CXX", "g++")
+            .env("CFLAGS", &native_flags)
+            .env("CXXFLAGS", &native_flags)
+            // Use the environment's thread-enabled OpenSSL archives if selected.
+            // Vendored Configure treats GNU -static as disabling OpenSSL threads.
+            .env("OPENSSL_STATIC", "1")
             .env(
                 "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
-                format!("/usr/bin/{}", context.compiler),
+                &context.compiler,
             )
             .env("SOURCE_DATE_EPOCH", "0"))?;
         ensure!(
@@ -203,12 +375,15 @@ impl Component for Nodekit {
             "Cargo modified the committed lock"
         );
         elf::package_static_pie(
-            &target.join(recipe::RUST_HOST).join("release/nodekit"),
+            &target
+                .join(recipe::RUST_HOST)
+                .join("release")
+                .join(self.program.name()),
             &staging.join("payload"),
-            "usr/bin/nodekit",
+            &format!("usr/bin/{}", self.program.name()),
         )?;
         fs::write(staging.join("sources.toml"), self.source_record()?)?;
-        fs::write(staging.join("build-options.txt"), CONFIG)?;
+        fs::write(staging.join("build-options.txt"), self.config())?;
         Ok(0)
     }
 
@@ -218,30 +393,22 @@ impl Component for Nodekit {
             "nodekit source receipt mismatch"
         );
         ensure!(
-            fs::read_to_string(root.join("build-options.txt"))? == CONFIG,
-            "nodekit build policy mismatch"
+            fs::read_to_string(root.join("build-options.txt"))? == self.config(),
+            "workspace executable build policy mismatch"
         );
-        let binary = check_payload_layout(&root.join("payload"))?;
+        let binary = check_program_layout(&root.join("payload"), self.program)?;
         elf::verify_static_pie(&binary)?;
-        let executable = binary
-            .to_str()
-            .context("non-UTF8 nodekit executable path")?;
-        let version = capture(tool(executable).arg("--version"))?;
-        ensure!(
-            version.trim() == format!("nodekit {}", self.version),
-            "nodekit version mismatch"
-        );
-        let help = capture(tool(executable).arg("--help"))?;
-        ensure!(
-            help.contains("not implemented") && help.contains("blocking placeholder"),
-            "scaffold incorrectly advertises runtime readiness"
-        );
-        let serve = tool(executable).arg("serve").output()?;
-        ensure!(
-            serve.status.code() == Some(1)
-                && String::from_utf8(serve.stderr)?.contains("refusing to start"),
-            "unimplemented runtime did not fail closed"
-        );
+        let bytes = fs::read(binary)?;
+        if self.program == Program::Image {
+            self.builder_sources
+                .as_ref()
+                .context("missing image recipe snapshot")?
+                .verify_embedded(&bytes)?;
+        } else {
+            self.verify_embedded(&bytes)?;
+        }
+        // Do not execute the payload: it requires a TSM slot and starts a server.
+        // Embedded bytes are input hints, not proof of provider identity or approval.
         Ok(())
     }
 }
@@ -264,9 +431,14 @@ fn rustflags(workspace: &Path, cargo: &Path) -> String {
 
 // A static runtime contributes exactly one executable, never a loader/library
 // closure. Check both freshly built output and the producer's assembly handoff.
+#[cfg(test)]
 fn check_payload_layout(root: &Path) -> Result<PathBuf> {
+    check_program_layout(root, Program::Node)
+}
+
+fn check_program_layout(root: &Path, program: Program) -> Result<PathBuf> {
     let mut path = root.to_owned();
-    for name in ["usr", "bin", "nodekit"] {
+    for name in ["usr", "bin", program.name()] {
         ensure!(
             fs::symlink_metadata(&path)?.is_dir(),
             "nodekit payload directory must be regular"
@@ -274,7 +446,8 @@ fn check_payload_layout(root: &Path) -> Result<PathBuf> {
         let entries = fs::read_dir(&path)?.collect::<std::io::Result<Vec<_>>>()?;
         ensure!(
             entries.len() == 1 && entries[0].file_name() == name,
-            "nodekit payload must contain only usr/bin/nodekit"
+            "executable payload must contain only usr/bin/{}",
+            program.name()
         );
         path.push(name);
     }
@@ -313,6 +486,48 @@ fn snapshot_tree(root: &Path, path: &Path, files: &mut BTreeMap<String, Vec<u8>>
     Ok(())
 }
 
+// This is the only runtime path dependency. Reject new crates/build inputs until
+// their snapshot policy is explicit; tests and fixtures are not release inputs.
+fn snapshot_attestation(root: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let crates = root.join("crates");
+    ensure!(
+        fs::symlink_metadata(&crates)?.is_dir(),
+        "crates must be a real directory"
+    );
+    for entry in fs::read_dir(&crates)? {
+        ensure!(
+            entry?.file_name() == "attestation",
+            "unsupported runtime crate"
+        );
+    }
+    let path = crates.join("attestation");
+    ensure!(
+        fs::symlink_metadata(&path)?.is_dir(),
+        "attestation must be a real directory"
+    );
+    for entry in fs::read_dir(&path)? {
+        let entry = entry?;
+        ensure!(
+            matches!(
+                entry.file_name().to_str(),
+                Some("Cargo.toml" | "src" | "tests")
+            ) || entry.path().extension().is_some_and(|ext| ext == "md"),
+            "unsupported attestation package input: {}",
+            entry.path().display()
+        );
+    }
+    ensure!(
+        fs::symlink_metadata(path.join("Cargo.toml"))?.is_file(),
+        "attestation manifest must be regular"
+    );
+    ensure!(
+        fs::symlink_metadata(path.join("src"))?.is_dir(),
+        "attestation source root must be a real directory"
+    );
+    snapshot_tree(root, &path.join("Cargo.toml"), files)?;
+    snapshot_tree(root, &path.join("src"), files)
+}
+
 fn snapshot_hash(files: &BTreeMap<String, Vec<u8>>) -> String {
     let mut hash = Sha256::new();
     recipe::hash_field(&mut hash, b"nodekit:workspace-source:v1");
@@ -335,11 +550,112 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(
             root.join("Cargo.toml"),
-            "[package]\nname=\"nodekit\"\nversion=\"0.1.1\"\n[workspace]\nmembers=[]",
+            "[package]\nname=\"nodekit\"\nversion=\"0.1.1\"\n[dependencies]\nattestation={path=\"crates/attestation\"}\n[workspace]\nmembers=[]",
         )
         .unwrap();
         fs::write(root.join("Cargo.lock"), "version=4").unwrap();
+        fs::write(
+            root.join("manifest.toml"),
+            "# exact embedded fixture\nschema = 2\n",
+        )
+        .unwrap();
         fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir_all(root.join("crates/attestation/src")).unwrap();
+        fs::write(
+            root.join("crates/attestation/Cargo.toml"),
+            "[package]\nname=\"attestation\"\nversion=\"0.1.0\"",
+        )
+        .unwrap();
+        fs::write(root.join("crates/attestation/src/lib.rs"), "// fixture\n").unwrap();
+    }
+
+    #[test]
+    fn captured_manifest_is_frozen_and_mismatched_input_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        workspace(root.path());
+        let runtime = Nodekit::load(root.path(), "gcp", TEST_REVISION).unwrap();
+        let original = fs::read(root.path().join("manifest.toml")).unwrap();
+        runtime.check_manifest(&original).unwrap();
+        fs::write(root.path().join("manifest.toml"), "changed after capture").unwrap();
+        assert!(runtime.check_manifest(b"changed after capture").is_err());
+        assert!(runtime.check_manifest(&[]).is_err());
+        let staged = tempfile::tempdir().unwrap();
+        runtime
+            .stage(staged.path(), &recipe::Sources::new(&[]).unwrap())
+            .unwrap();
+        assert_eq!(
+            fs::read(staged.path().join("manifest.toml")).unwrap(),
+            original
+        );
+        fs::remove_file(root.path().join("manifest.toml")).unwrap();
+        assert!(Nodekit::load(root.path(), "gcp", TEST_REVISION).is_err());
+        std::os::unix::fs::symlink(
+            staged.path().join("manifest.toml"),
+            root.path().join("manifest.toml"),
+        )
+        .unwrap();
+        assert!(Nodekit::load(root.path(), "gcp", TEST_REVISION).is_err());
+    }
+
+    #[test]
+    fn metadata_overrides_command_environment_and_is_bound_to_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        workspace(root.path());
+        let runtime = Nodekit::load(root.path(), "gcp", TEST_REVISION).unwrap();
+        let mut command = std::process::Command::new("not-executed");
+        command
+            .env("NODEKIT_PROVIDER", "poison-provider")
+            .env("NODEKIT_REVISION", "poison-revision");
+        runtime.compile_environment(&mut command);
+        let environment = command.get_envs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            environment[std::ffi::OsStr::new("NODEKIT_PROVIDER")],
+            Some(std::ffi::OsStr::new("gcp"))
+        );
+        assert_eq!(
+            environment[std::ffi::OsStr::new("NODEKIT_REVISION")],
+            Some(std::ffi::OsStr::new(TEST_REVISION))
+        );
+        let record: toml::Value = toml::from_str(&runtime.source_record().unwrap()).unwrap();
+        assert_eq!(record["provider"].as_str(), Some("gcp"));
+        assert_eq!(record["revision"].as_str(), Some(TEST_REVISION));
+        assert_eq!(
+            record["sha256"].as_str(),
+            Some(runtime.source().sha256.as_str())
+        );
+        assert_eq!(
+            record["workspace_sha256"].as_str(),
+            Some(runtime.source_hash())
+        );
+        let values = [
+            runtime.files["manifest.toml"].as_slice(),
+            b"gcp",
+            TEST_REVISION.as_bytes(),
+        ];
+        let bytes = values
+            .iter()
+            .flat_map(|value| value.iter().copied().chain([0]))
+            .collect::<Vec<_>>();
+        runtime.verify_embedded(&bytes).unwrap();
+        assert!((0..values.len()).all(|missing| {
+            let incomplete = values
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != missing)
+                .flat_map(|(_, value)| value.iter().copied().chain([0]))
+                .collect::<Vec<_>>();
+            runtime.verify_embedded(&incomplete).is_err()
+        }));
+        assert!(
+            [
+                ("", TEST_REVISION),
+                ("gcp\n", TEST_REVISION),
+                ("gcp", "HEAD"),
+                ("gcp", "")
+            ]
+            .into_iter()
+            .all(|(provider, revision)| Nodekit::load(root.path(), provider, revision).is_err())
+        );
     }
 
     #[test]
@@ -388,15 +704,25 @@ mod tests {
     fn version_equality_never_hides_changed_added_or_removed_sources() {
         let temp = tempfile::tempdir().unwrap();
         workspace(temp.path());
-        let first = Nodekit::load(temp.path()).unwrap();
+        let first = Nodekit::load(temp.path(), "native", TEST_REVISION).unwrap();
         fs::write(temp.path().join("src/extra.rs"), "// new input").unwrap();
-        let next = Nodekit::load(temp.path()).unwrap();
+        let next = Nodekit::load(temp.path(), "native", TEST_REVISION).unwrap();
         assert_eq!(first.version, next.version);
         assert_ne!(first.hash, next.hash);
         fs::remove_file(temp.path().join("src/extra.rs")).unwrap();
-        assert_eq!(first.hash, Nodekit::load(temp.path()).unwrap().hash);
+        assert_eq!(
+            first.hash,
+            Nodekit::load(temp.path(), "native", TEST_REVISION)
+                .unwrap()
+                .hash
+        );
         fs::write(temp.path().join("src/main.rs"), "fn main() { panic!() }").unwrap();
-        assert_ne!(first.hash, Nodekit::load(temp.path()).unwrap().hash);
+        assert_ne!(
+            first.hash,
+            Nodekit::load(temp.path(), "native", TEST_REVISION)
+                .unwrap()
+                .hash
+        );
     }
 
     #[test]
@@ -404,9 +730,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         workspace(temp.path());
         std::os::unix::fs::symlink("/etc/passwd", temp.path().join("src/alias")).unwrap();
-        assert!(Nodekit::load(temp.path()).is_err());
+        assert!(Nodekit::load(temp.path(), "native", TEST_REVISION).is_err());
         fs::remove_file(temp.path().join("src/alias")).unwrap();
         fs::write(temp.path().join("build.rs"), "fn main() {}").unwrap();
-        assert!(Nodekit::load(temp.path()).is_err());
+        assert!(Nodekit::load(temp.path(), "native", TEST_REVISION).is_err());
     }
 }

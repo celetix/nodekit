@@ -1,4 +1,5 @@
-//! Assemble one initramfs root. Boot measurement/attestation is a separate boundary.
+//! Assemble an independent ext4 initrd and copy the completed kernel unchanged.
+//! Boot measurement/attestation is a separate boundary.
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -7,36 +8,49 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    Target,
     components::{
         Artifact, BuildContext, Component, Dependency, RecipeInput, SourceIdentity,
         busybox::{BusyBox, Variant},
         dhcpcd::Dhcpcd,
         file_hash,
         init::Init,
-        kernel::Kernel,
-        nodekit::Nodekit,
+        kernel::{CMDLINE, Kernel},
+        nodekit::{Nodekit, Program},
+        runtime::Runtime,
+        workspace::Workspace,
     },
+    efi, ext4,
     manifest::{AssemblyPins, NetworkProfile},
     recipe,
     source::{run, tool},
     tree::{Content, EPOCH, Tree},
-    uki,
 };
 
-const CONFIG: &str = "layout=single-initramfs\nroot=initramfs\nuid=0\ngid=0\nepoch=1\ninitramfs=newc,gzip-n-9\nservice-exec=nodekit-idle-ntpd-foreground\n";
+const CONFIG: &str = "layout=independent-kernel-ext4-initrd\nroot=ext4-ram0\nblock-size=4096\njournal=none\nuid=0\ngid=0\nepoch=1\ninitrd=ext4,gzip-n-9\nservice-exec=build-target-and-ntpd-foreground\n";
 const NETWORK: &str = include_str!("../config/network.conf");
 const NTP: &str = include_str!("../config/ntp.conf");
-const CMDLINE: &str = "console=ttyS0 random.trust_cpu=on random.trust_bootloader=off\n";
 const NAMES: &[&str] = &["kernel", "busybox-init", "busybox-ntpd", "init", "nodekit"];
+const CA_NAMES: &[&str] = &[
+    "kernel",
+    "busybox-init",
+    "busybox-ntpd",
+    "init",
+    "ca",
+    "image",
+    "workspace",
+    "runtime",
+];
 const OUTPUTS: &[&str] = &[
     "bzImage",
-    "initramfs.cpio.gz",
-    "nodekit.efi",
+    "kernel.config",
+    "rootfs.ext4",
+    "initrd.gz",
     "cmdline.txt",
     "build-options.txt",
     "assembly.toml",
@@ -54,16 +68,18 @@ struct Input {
 struct Description {
     schema: u32,
     runtime_ready: bool,
+    target: Target,
+    root: ext4::Layout,
     network_profile: NetworkProfile,
-    uki_tools: uki::Tools,
     missing: Vec<String>,
     inputs: BTreeMap<String, Input>,
     files: BTreeMap<String, Artifact>,
 }
 
 pub struct Assembly {
+    target: Target,
+    layout: ext4::Layout,
     profile: NetworkProfile,
-    uki: uki::Tools,
     dependencies: BTreeMap<String, Dependency>,
     inputs: BTreeMap<String, Input>,
     tree: Tree,
@@ -72,21 +88,39 @@ pub struct Assembly {
 
 impl Assembly {
     pub fn network_profile(output: &Dependency) -> Result<NetworkProfile> {
+        Ok(Self::receipt(output)?.network_profile)
+    }
+
+    pub fn target(output: &Dependency) -> Result<Target> {
+        Ok(Self::receipt(output)?.target)
+    }
+
+    fn receipt(output: &Dependency) -> Result<Description> {
         output.expect("assembly")?;
         let receipt: Description =
             toml::from_str(std::str::from_utf8(&output.read("assembly.toml")?)?)?;
         ensure!(
-            receipt.schema == 4 && !receipt.runtime_ready,
+            receipt.schema == 7
+                && !receipt.runtime_ready
+                && receipt.root == ext4::Layout::for_target(receipt.target),
             "unsupported assembly receipt"
         );
-        Ok(receipt.network_profile)
+        Ok(receipt)
     }
 
-    pub fn new(paths: BTreeMap<String, PathBuf>, profile: NetworkProfile) -> Result<Self> {
+    pub fn new(
+        paths: BTreeMap<String, PathBuf>,
+        profile: NetworkProfile,
+        target: Target,
+    ) -> Result<Self> {
         let dhcp = profile == NetworkProfile::Dhcp;
+        let names = match target {
+            Target::Node => NAMES,
+            Target::Ca => CA_NAMES,
+        };
         ensure!(
-            paths.len() == NAMES.len() + 2 * usize::from(dhcp)
-                && NAMES.iter().all(|name| paths.contains_key(*name))
+            paths.len() == names.len() + 2 * usize::from(dhcp)
+                && names.iter().all(|name| paths.contains_key(*name))
                 && paths.contains_key("dhcpcd") == dhcp
                 && paths.contains_key("busybox-dhcp") == dhcp,
             "wrong assembly dependency set"
@@ -105,18 +139,29 @@ impl Assembly {
             dependencies.insert(name, dependency);
         }
 
-        let uki = uki::Tools::load()?;
+        let layout = ext4::Layout::for_target(target);
+        let capacity: u64 = std::str::from_utf8(&dependencies["kernel"].read("config")?)?
+            .lines()
+            .find_map(|line| line.strip_prefix("CONFIG_BLK_DEV_RAM_SIZE="))
+            .context("kernel RAM disk capacity missing")?
+            .parse()?;
+        ensure!(
+            capacity >= layout.bytes / 1024,
+            "kernel RAM disk capacity is smaller than ext4 image"
+        );
+
         let source_sha256 = recipe::sha256(
             format!(
-                "nodekit:assembly-with-uki:v1\n{}\n{}",
-                source_hash(&inputs, profile, NETWORK, NTP)?,
-                uki.identity()?
+                "nodekit:assembly-ext4-initrd:v2\n{}\n{}\n{CMDLINE}",
+                target.as_str(),
+                source_hash(&inputs, profile, NETWORK, NTP)?
             )
             .as_bytes(),
         );
         let mut result = Self {
+            target,
+            layout,
             profile,
-            uki,
             dependencies,
             inputs,
             tree: Tree::default(),
@@ -129,13 +174,34 @@ impl Assembly {
     fn guest_tree(&self) -> Result<Tree> {
         let mut tree = Tree::default();
         let script = Init::script(&self.dependencies["init"])?;
-        ensure!(
-            script == Init::render(self.profile)?,
-            "init network profile mismatch"
-        );
+        let expected = match self.target {
+            Target::Node => Init::render(self.profile)?,
+            Target::Ca => Init::render_target(
+                self.profile,
+                self.target,
+                Some(&Runtime::view(&self.dependencies["runtime"])?),
+            )?,
+        };
+        ensure!(script == expected, "init network profile mismatch");
         tree.file("init", 0o755, &script)?;
+        tree.add("lost+found", 0o700, Content::Directory)?;
         tree.payload(Init::payload(&self.dependencies["init"])?)?;
-        tree.payload(Nodekit::payload(&self.dependencies["nodekit"])?)?;
+        match self.target {
+            Target::Node => tree.payload(Nodekit::payload(&self.dependencies["nodekit"])?)?,
+            Target::Ca => {
+                tree.payload(Nodekit::program_payload(
+                    &self.dependencies["ca"],
+                    Program::Ca,
+                )?)?;
+                tree.payload(Nodekit::program_payload(
+                    &self.dependencies["image"],
+                    Program::Image,
+                )?)?;
+                tree.payload(Workspace::payload(&self.dependencies["workspace"])?)?;
+                tree.add("workspace/nodekit/target/image", 0o755, Content::Directory)?;
+                Runtime::install(&self.dependencies["runtime"], &mut tree)?;
+            }
+        }
         tree.file(
             "bin/busybox-init",
             0o755,
@@ -180,8 +246,19 @@ impl Assembly {
         tree.text("etc/hosts", "127.0.0.1 localhost nodekit\n")?;
         // Omit nsswitch.conf: use the pinned libc's default lookup policy.
         let passwd = "root:x:0:0:root:/:/sbin/nologin\nnodekit:x:10001:10001:nodekit:/run/nodekit:/sbin/nologin\nntpd:x:10002:10002:ntpd:/run/ntpd:/sbin/nologin\n";
+        let passwd = if self.target == Target::Ca {
+            "root:x:0:0:root:/:/sbin/nologin\nworker:x:1000:1000:worker:/tmp:/bin/sh\nca:x:10001:10001:ca:/tmp:/sbin/nologin\nntpd:x:10002:10002:ntpd:/run/ntpd:/sbin/nologin\n"
+        } else {
+            passwd
+        };
         tree.text("etc/passwd", passwd)?;
-        // OS identification remains in the UKI's explicit .osrel section only.
+        if self.target == Target::Ca {
+            tree.text(
+                "etc/group",
+                "root:x:0:\nworker:x:1000:\nca:x:10001:\nntpd:x:10002:\n",
+            )?;
+        }
+        // Release metadata stays in artifact receipts, not a UKI .osrel section.
         // Mount tools use proc directly; no guest os-release or mtab alias.
 
         ensure!(
@@ -195,9 +272,12 @@ impl Assembly {
 
     fn policy(&self) -> String {
         format!(
-            "{CONFIG}{}network-profile={}\n",
-            uki::POLICY,
-            self.profile.as_str()
+            "{CONFIG}{}network-profile={}\ntarget={}\nroot-bytes={}\ninodes={}\n",
+            efi::POLICY,
+            self.profile.as_str(),
+            self.target.as_str(),
+            self.layout.bytes,
+            self.layout.inodes
         )
     }
 
@@ -207,15 +287,24 @@ impl Assembly {
             files.insert((*path).into(), file_hash(&root.join(path))?);
         }
         Ok(Description {
-            schema: 4,
+            schema: 7,
             runtime_ready: false,
+            target: self.target,
+            root: self.layout,
             network_profile: self.profile,
-            uki_tools: uki::Tools::load()?,
-            missing: vec![
-                "nodekit-log-readers-tsm-access".into(),
-                "seccomp-not-applied".into(),
-                "nodekit-server-tls-attestation".into(),
-            ],
+            missing: match self.target {
+                Target::Node => vec![
+                    "nodekit-log-readers-tsm-access".into(),
+                    "seccomp-not-applied".into(),
+                    "nodekit-server-tls-attestation".into(),
+                ],
+                Target::Ca => vec![
+                    "ca-in-guest-worker-qualification".into(),
+                    "ca-budget-retention-validation".into(),
+                    "ca-coordinator-control-authorization".into(),
+                    "seccomp-not-applied".into(),
+                ],
+            },
             inputs: self.inputs.clone(),
             files,
         })
@@ -225,33 +314,19 @@ impl Assembly {
 impl Component for Assembly {
     type Pins = AssemblyPins;
 
-    fn dependencies(pin: &AssemblyPins) -> Result<BTreeMap<String, String>> {
-        recipe::require_exact(
-            &pin.dependencies,
-            &[
-                "systemd-boot-efi",
-                "systemd-ukify",
-                // BEGIN TEMP GCP UEFI PROFILE build tools.
-                "dosfstools",
-                "fdisk",
-                "mtools",
-                // END TEMP GCP UEFI PROFILE build tools.
-            ],
-            "assembly dependencies",
-        )?;
-        Ok(pin.dependencies.clone())
-    }
-
     fn implementation_inputs() -> Vec<RecipeInput> {
         let mut inputs: Vec<RecipeInput> = vec![
             ("image/src/assembly.rs", include_bytes!("assembly.rs")),
             ("image/src/tree.rs", include_bytes!("tree.rs")),
-            ("image/src/uki.rs", include_bytes!("uki.rs")),
+            ("image/src/ext4.rs", include_bytes!("ext4.rs")),
+            ("image/src/efi.rs", include_bytes!("efi.rs")),
         ];
         inputs.extend(Kernel::implementation_inputs());
         inputs.extend(BusyBox::implementation_inputs());
         inputs.extend(Init::implementation_inputs());
         inputs.extend(Nodekit::implementation_inputs());
+        inputs.extend(Workspace::implementation_inputs());
+        inputs.extend(Runtime::implementation_inputs());
         // Stage the module/config even for static: the builder compiles both
         // recipes, but only DHCP builds/package the daemon.
         inputs.extend(Dhcpcd::implementation_inputs());
@@ -260,6 +335,10 @@ impl Component for Assembly {
 
     fn config_inputs() -> &'static [RecipeInput] {
         &[
+            (
+                "image/config/mke2fs.conf",
+                include_bytes!("../config/mke2fs.conf"),
+            ),
             (
                 "image/config/network.conf",
                 include_bytes!("../config/network.conf"),
@@ -291,28 +370,30 @@ impl Component for Assembly {
         OUTPUTS
     }
 
-    fn compile(&self, _: &BuildContext, work: &Path, out: &Path) -> Result<u64> {
+    fn compile(&self, context: &BuildContext, work: &Path, out: &Path) -> Result<u64> {
+        ensure!(
+            context.target == self.target,
+            "assembly target differs from build context"
+        );
         let temp = tempfile::Builder::new()
             .prefix("assemble-")
             .tempdir_in(work)?;
-        fs::write(
-            out.join("bzImage"),
-            Kernel::image(&self.dependencies["kernel"])?,
-        )?;
 
-        let staging = temp.path().join("initramfs");
-        self.tree.materialize(&staging)?;
-        let spec = temp.path().join("initramfs.list");
-        fs::write(&spec, self.tree.cpio_spec(&staging)?)?;
-        let cpio = temp.path().join("initramfs.cpio");
-        Kernel::archive(&self.dependencies["kernel"], &spec, EPOCH, &cpio)?;
-        self.tree.verify_cpio(&fs::read(&cpio)?)?;
+        ext4::build(
+            &self.tree,
+            temp.path(),
+            &out.join("rootfs.ext4"),
+            self.layout,
+        )?;
         run(tool("/usr/bin/gzip")
             .args(["-n", "-9", "-c"])
-            .arg(&cpio)
-            .stdout(File::create_new(out.join("initramfs.cpio.gz"))?))?;
-        fs::write(out.join("cmdline.txt"), CMDLINE)?;
-        self.uki.build(out, temp.path(), os_release().as_bytes())?;
+            .arg(out.join("rootfs.ext4"))
+            .stdout(File::create_new(out.join("initrd.gz"))?))?;
+        fs::write(out.join("cmdline.txt"), format!("{CMDLINE}\n"))?;
+        let kernel = &self.dependencies["kernel"];
+        kernel.recheck()?;
+        fs::copy(kernel.file("bzImage")?, out.join("bzImage"))?;
+        fs::copy(kernel.file("config")?, out.join("kernel.config"))?;
         fs::write(out.join("build-options.txt"), self.policy())?;
         for file in OUTPUTS.iter().filter(|path| **path != "assembly.toml") {
             fs::set_permissions(out.join(file), fs::Permissions::from_mode(0o644))?;
@@ -333,35 +414,31 @@ impl Component for Assembly {
             "assembly receipt mismatch"
         );
         ensure!(
-            fs::read(root.join("bzImage"))? == Kernel::image(&self.dependencies["kernel"])?,
-            "wrong assembled kernel"
-        );
-        ensure!(
             fs::read_to_string(root.join("build-options.txt"))? == self.policy()
-                && fs::read_to_string(root.join("cmdline.txt"))? == CMDLINE,
+                && fs::read_to_string(root.join("cmdline.txt"))? == format!("{CMDLINE}\n"),
             "assembly policy mismatch"
         );
 
+        ext4::verify(&self.tree, &root.join("rootfs.ext4"), self.layout)?;
         let unpacked = tempfile::NamedTempFile::new()?;
         run(tool("/usr/bin/gzip")
             .args(["-d", "-c"])
-            .arg(root.join("initramfs.cpio.gz"))
+            .arg(root.join("initrd.gz"))
             .stdout(unpacked.reopen()?))?;
         ensure!(
-            unpacked.as_file().metadata()?.len() < 256 * 1024 * 1024,
-            "oversized initramfs"
+            unpacked.as_file().metadata()?.len() == self.layout.bytes
+                && fs::read(unpacked.path())? == fs::read(root.join("rootfs.ext4"))?,
+            "initrd differs from ext4 producer output"
         );
-        self.tree.verify_cpio(&fs::read(unpacked.path())?)?;
-        self.uki.verify(root, os_release().as_bytes())?;
+        let kernel = &self.dependencies["kernel"];
+        kernel.recheck()?;
+        ensure!(
+            fs::read(root.join("kernel.config"))? == kernel.read("config")?,
+            "kernel configuration changed in assembly"
+        );
+        efi::verify(&fs::read(root.join("bzImage"))?, &Kernel::image(kernel)?)?;
         Ok(())
     }
-}
-
-fn os_release() -> String {
-    format!(
-        "ID=nodekit\nNAME=nodekit\nBUILD_ID={}\n",
-        env!("CARGO_PKG_VERSION")
-    )
 }
 
 fn network_dns(text: &str) -> Result<String> {

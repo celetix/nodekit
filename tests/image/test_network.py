@@ -12,9 +12,10 @@ import signal
 import subprocess
 import tempfile
 import unittest
+from init_fixture import node
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = (ROOT / "image/init/init.sh").read_text()
+TEMPLATE = node("dhcp")
 FUNCTIONS = TEMPLATE.split("# No arguments: supervisor only.", 1)[0]
 DHCP = os.environ.get("NODEKIT_TEST_DHCP")
 PAYLOAD = os.environ.get("NODEKIT_TEST_DHCPCD_PAYLOAD")
@@ -34,15 +35,15 @@ esac
         path.chmod(0o755)
 
     def run_shell(self, body, replacements=None):
-        source = FUNCTIONS.replace("@NETWORK_SETUP_CALL@", "configure_dhcp")
+        source = FUNCTIONS
         for before, after in (replacements or {}).items():
             source = source.replace(before, str(after))
         source += '\nstop() { printf "STOP:%s\\n" "$1"; exit 125; }\n' + body
         return subprocess.run(SHELL + ["-c", source], capture_output=True, text=True, timeout=5)
 
     def test_both_rendered_scripts_have_valid_syntax(self):
-        for call in ("configure_static", "configure_dhcp"):
-            result = subprocess.run(SHELL + ["-n"], input=TEMPLATE.replace("@NETWORK_SETUP_CALL@", call), text=True, capture_output=True)
+        for profile in ("static", "dhcp"):
+            result = subprocess.run(SHELL + ["-n"], input=node(profile), text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_static_policy_and_ntp_are_validated_independently(self):
@@ -124,7 +125,7 @@ printf 'READY\\n'
                 duration = "0.1" if scenario == "role-exit" else "10"
                 role.write_text(f'#!/bin/sh\nprintf "%s\\n" "$2" >> {shlex.quote(str(marker))}\nexec /bin/sleep {duration}\n')
                 role.chmod(0o755)
-                source = FUNCTIONS.replace("@NETWORK_SETUP_CALL@", "configure_dhcp")
+                source = FUNCTIONS
                 gate = '[ "$$" -eq 1 ] ||'
                 self.assertEqual(source.count(gate), 1)
                 source = source.replace(gate, "true ||").replace("/bin/busybox-init", str(launcher)).replace("/bin/busybox", str(launcher)).replace("/run/log/system.pipe", str(log))

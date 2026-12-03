@@ -13,7 +13,6 @@ use super::{BuildContext, Component, Dependency, Payload, RecipeInput, SourceIde
 use crate::{
     elf,
     manifest::SourcePins,
-    recipe,
     source::{self, capture, run, tool},
 };
 
@@ -62,13 +61,12 @@ impl Dhcpcd<'_> {
 impl Component for Dhcpcd<'_> {
     type Pins = SourcePins;
 
-    fn dependencies(pin: &SourcePins) -> Result<BTreeMap<String, String>> {
+    fn validate_pins(pin: &SourcePins) -> Result<()> {
         ensure!(
             pin.version == "10.3.1",
             "dhcpcd recipe supports the reviewed 10.3.1 release only"
         );
-        recipe::require_exact(&pin.dependencies, &[], "dhcpcd dependencies")?;
-        Ok(pin.dependencies.clone())
+        Ok(())
     }
 
     fn implementation_inputs() -> Vec<RecipeInput> {
@@ -214,14 +212,15 @@ impl Component for Dhcpcd<'_> {
             fs::read_to_string(root.join("build-options.txt"))? == build_options(),
             "dhcpcd build policy mismatch"
         );
-        let config = fs::read_to_string(root.join("config.h"))?;
-        let make = fs::read_to_string(root.join("config.mk"))?;
-        check_configuration(&config, &make)?;
+        check_configuration(
+            &fs::read_to_string(root.join("config.h"))?,
+            &fs::read_to_string(root.join("config.mk"))?,
+        )?;
         for name in [
             "usr/libexec/dhcpcd-run-hooks",
             "usr/libexec/dhcpcd-hooks/20-resolv.conf",
         ] {
-            run(tool("/bin/sh").arg("-n").arg(payload.join(name)))?;
+            run(tool("sh").arg("-n").arg(payload.join(name)))?;
         }
         Ok(())
     }
@@ -268,7 +267,7 @@ impl Builder {
         let mut command = tool(name);
         command
             .current_dir(&self.tree)
-            .env("CC", format!("/usr/bin/{}", self.compiler))
+            .env("CC", &self.compiler)
             .env(
                 "CFLAGS",
                 format!(

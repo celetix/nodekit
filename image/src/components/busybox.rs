@@ -16,7 +16,6 @@ use super::{
 use crate::{
     elf,
     manifest::SourcePins,
-    recipe,
     source::{self, capture, run, tool},
 };
 
@@ -70,7 +69,7 @@ impl BusyBox<'_> {
     fn applets(&self) -> &'static str {
         match self.variant {
             Variant::Init => {
-                "chmod\nchown\nenv\nip\nkill\nmkdir\nmkfifo\nmount\npivot_root\npoweroff\nrmdir\nsh\nsleep\nstat\ntee\numount\nunshare\n"
+                "chmod\nchown\nenv\nip\nkill\nln\nmkdir\nmkfifo\nmount\npivot_root\npoweroff\nrmdir\nsh\nsleep\nstat\ntee\numount\nunshare\n"
             }
             Variant::Dhcp => "cat\nchmod\necho\nmkdir\nrm\nsh\n",
             Variant::Ntpd => "ntpd\n",
@@ -81,18 +80,12 @@ impl BusyBox<'_> {
 impl Component for BusyBox<'_> {
     type Pins = SourcePins;
 
-    fn dependencies(pin: &SourcePins) -> Result<BTreeMap<String, String>> {
+    fn validate_pins(pin: &SourcePins) -> Result<()> {
         ensure!(
             pin.version.starts_with("1.38."),
             "the current BusyBox recipe supports the 1.38 series only"
         );
-        recipe::require_exact(
-            &pin.dependencies,
-            // glibc development files, bzip2 and Linux UAPI are image-provided.
-            &[],
-            "BusyBox dependencies",
-        )?;
-        Ok(pin.dependencies.clone())
+        Ok(())
     }
 
     fn implementation_inputs() -> Vec<RecipeInput> {
@@ -131,7 +124,9 @@ impl Component for BusyBox<'_> {
         );
         for name in ["libc.a", "libc_nonshared.a", "rcrt1.o", "crti.o", "crtn.o"] {
             let path = capture(
-                tool(&format!("/usr/bin/{compiler}")).arg(format!("-print-file-name={name}")),
+                tool(compiler)
+                    .arg("-static-pie")
+                    .arg(format!("-print-file-name={name}")),
             )?;
             let path = Path::new(path.trim());
             ensure!(
@@ -140,8 +135,8 @@ impl Component for BusyBox<'_> {
             );
             let path = path.canonicalize()?;
             ensure!(
-                path.starts_with("/usr/lib/x86_64-linux-gnu") && path.is_file(),
-                "glibc input outside image library directory: {name}"
+                crate::environment::contains(&path) && path.is_file(),
+                "glibc input outside verified environment: {name}"
             );
             writeln!(report, "{name}={}", path.display())?;
         }
@@ -215,8 +210,13 @@ impl Component for BusyBox<'_> {
         // values. Generate the full symbol inventory first, then overlay only
         // known requested symbols and resolve it noninteractively via defconfig.
         configure(builder.make().arg("allnoconfig"))?;
-        let baseline = fs::read_to_string(builder.output.join(".config"))?;
-        fs::write(&seed, seed_config(&baseline, self.config())?)?;
+        fs::write(
+            &seed,
+            seed_config(
+                &fs::read_to_string(builder.output.join(".config"))?,
+                self.config(),
+            )?,
+        )?;
         configure(
             builder
                 .make()
@@ -323,8 +323,8 @@ impl Builder {
         let mut command = tool("make");
         command.arg("-C").arg(&self.tree).arg(format!("O={}", self.output.display()))
             .arg("ARCH=x86_64")
-            .arg(format!("CC=/usr/bin/{}", self.compiler))
-            .arg(format!("HOSTCC=/usr/bin/{}", self.compiler))
+            .arg(format!("CC={}", self.compiler))
+            .arg(format!("HOSTCC={}", self.compiler))
             .arg(format!("CONFIG_EXTRA_CFLAGS=-ffile-prefix-map={}=/usr/src/busybox -ffile-prefix-map={}=/usr/src/busybox-build", self.tree.display(), self.output.display()))
             .env("KCONFIG_NOTIMESTAMP", "1")
             .env("SOURCE_DATE_EPOCH", self.epoch.to_string());
@@ -438,7 +438,7 @@ mod tests {
             assert!(build.config().contains("CONFIG_STATIC=y"));
             assert!(build.config().contains("CONFIG_STATIC_LIBGCC=y"));
             assert!(build.config().contains("CONFIG_PIE=y"));
-            assert!(BusyBox::dependencies(build.pin).unwrap().is_empty());
+            BusyBox::validate_pins(build.pin).unwrap();
             assert!(build.outputs().contains(&build.binary()));
             assert!(!build.applets().contains("modprobe"));
             assert!(!build.applets().contains("ash\n"));
@@ -455,15 +455,18 @@ mod tests {
         let setup = producer(Variant::Init);
         let tools = producer(Variant::Dhcp);
         assert_eq!(tools.applets(), "cat\nchmod\necho\nmkdir\nrm\nsh\n");
+        for retired in ["cp", "switch_root"] {
+            assert!(!setup.applets().lines().any(|name| name == retired));
+        }
         for applet in [
             "mount",
             "umount",
             "pivot_root",
+            "rmdir",
             "unshare",
             "ip",
             "chown",
             "mkfifo",
-            "rmdir",
             "env",
             "kill",
             "poweroff",
@@ -492,8 +495,8 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_str().unwrap())
             .collect::<Vec<_>>();
-        assert!(args.contains(&"CC=/usr/bin/gcc-14"));
-        assert!(args.contains(&"HOSTCC=/usr/bin/gcc-14"));
+        assert!(args.contains(&"CC=gcc-14"));
+        assert!(args.contains(&"HOSTCC=gcc-14"));
         assert!(args.contains(&"CONFIG_EXTRA_CFLAGS=-ffile-prefix-map=/source=/usr/src/busybox -ffile-prefix-map=/build=/usr/src/busybox-build"));
         assert!(
             !args.iter().any(|arg| arg.contains("musl")
@@ -503,8 +506,8 @@ mod tests {
         assert!(!command.get_envs().any(|(name, _)| name == "REALGCC"));
         let manifest = Manifest::parse(include_bytes!("../../../manifest.toml")).unwrap();
         let mut pin = manifest.components.busybox;
-        pin.dependencies.insert("musl".into(), "1.2.5".into());
-        assert!(BusyBox::dependencies(&pin).is_err());
+        pin.version = "2.0.0".into();
+        assert!(BusyBox::validate_pins(&pin).is_err());
     }
 
     #[test]

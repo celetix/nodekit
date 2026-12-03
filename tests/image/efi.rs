@@ -36,8 +36,7 @@ fn pe(sections: &[(&str, &[u8], usize)]) -> Vec<u8> {
 }
 
 #[test]
-fn exact_sections_and_stable_stub_are_required() {
-    let stub = pe(&[(".text", b"stub", 4)]);
+fn exact_kernel_copy_and_no_external_uki_sections_are_required() {
     let kernel = pe(&[(".text", b"kernel", 6)]);
     let kernel_size = kernel.len();
     let image = pe(&[
@@ -47,15 +46,8 @@ fn exact_sections_and_stable_stub_are_required() {
         (".cmdline", b"console=ttyS0\n", 14),
         (".osrel", b"ID=nodekit\n", 11),
     ]);
-    verify(
-        &image,
-        &stub,
-        &kernel,
-        b"gzip",
-        b"console=ttyS0\n",
-        b"ID=nodekit\n",
-    )
-    .unwrap();
+    verify(&kernel, &kernel).unwrap();
+    assert!(verify(&image, &image).is_err());
     for (needle, replacement) in [(b"gzip".as_slice(), b"evil".as_slice()), (b"stub", b"hack")] {
         let mut corrupt = image.clone();
         let at = corrupt
@@ -63,26 +55,7 @@ fn exact_sections_and_stable_stub_are_required() {
             .position(|bytes| bytes == needle)
             .unwrap();
         corrupt[at..at + needle.len()].copy_from_slice(replacement);
-        assert!(
-            verify(
-                &corrupt,
-                &stub,
-                &kernel,
-                b"gzip",
-                b"console=ttyS0\n",
-                b"ID=nodekit\n"
-            )
-            .is_err()
-        );
-    }
-    for invalid in [
-        b"".as_slice(),
-        b"x\n\n",
-        b"x\0\n",
-        b"x\r\n",
-        b"missing newline",
-    ] {
-        assert!(validate_cmdline(invalid).is_err());
+        assert!(verify(&corrupt, &kernel).is_err());
     }
 }
 
@@ -108,36 +81,75 @@ fn malformed_pe_ranges_duplicates_architecture_and_signatures_fail_closed() {
 }
 
 #[test]
-#[ignore = "pinned Linux/amd64 UKI build tools and NODEKIT_TEST_KERNEL required"]
-fn real_ukify_is_reproducible_and_embeds_exact_native_bytes() {
-    let kernel = std::env::var_os("NODEKIT_TEST_KERNEL").expect("fixture kernel");
-    let tools = Tools::load().unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let mut results = Vec::new();
-    for name in ["first", "second-different-path"] {
-        let directory = root.path().join(name);
-        fs::create_dir(&directory).unwrap();
-        fs::copy(&kernel, directory.join("bzImage")).unwrap();
-        fs::write(directory.join("cmdline.txt"), b"console=ttyS0\n").unwrap();
-        let fixture = directory.join("fixture");
-        fs::write(&fixture, b"PACKAGING FIXTURE, NOT A BOOTABLE INITRAMFS\n").unwrap();
-        run(tool("gzip")
-            .args(["-n", "-c"])
-            .arg(fixture)
-            .stdout(fs::File::create(directory.join("initramfs.cpio.gz")).unwrap()))
-        .unwrap();
-        tools
-            .build(&directory, &directory, b"ID=nodekit\n")
-            .unwrap();
-        let bytes = fs::read(directory.join("nodekit.efi")).unwrap();
-        results.push(bytes);
-        fs::write(directory.join("cmdline.txt"), "tampered\n").unwrap();
-        assert!(tools.verify(&directory, b"ID=nodekit\n").is_err());
+fn measurement_uses_file_order_excludes_checksum_and_includes_overlay() {
+    // Name order is deliberately opposite file order; BSS contributes no bytes.
+    let mut image = pe(&[
+        (".ztext", b"kernel", 6),
+        (".adata", b"data", 4),
+        (".bss", b"", 4096),
+    ]);
+    image.extend_from_slice(b"file overlay");
+    let expected: [u8; 48] = Sha384::new()
+        .chain_update(&image[..216])
+        .chain_update(&image[220..296])
+        .chain_update(&image[304..])
+        .finalize()
+        .into();
+    let digest = measurement(&image).unwrap();
+    assert_eq!(digest, expected);
+    assert_ne!(digest, <[u8; 48]>::from(Sha384::digest(&image)));
+    image[216..220].copy_from_slice(&0x1234_5678_u32.to_le_bytes());
+    assert_eq!(measurement(&image).unwrap(), digest);
+    let last = image.len() - 1;
+    for at in [2, 1024, 1536, last] {
+        let mut changed = image.clone();
+        changed[at] ^= 1;
+        assert_ne!(measurement(&changed).unwrap(), digest, "offset {at}");
     }
-    assert_eq!(results[0], results[1]);
-    println!(
-        "UKI fixture sha256={} bytes={} (not a guest boot)",
-        recipe::sha256(&results[0]),
-        results[0].len()
+    // Reordering section headers must not change the section-data hashing order.
+    let first = image[392..432].to_vec();
+    let second = image[432..472].to_vec();
+    image[392..432].copy_from_slice(&second);
+    image[432..472].copy_from_slice(&first);
+    let expected: [u8; 48] = Sha384::new()
+        .chain_update(&image[..216])
+        .chain_update(&image[220..296])
+        .chain_update(&image[304..])
+        .finalize()
+        .into();
+    assert_eq!(measurement(&image).unwrap(), expected);
+}
+
+#[test]
+fn measurement_rejects_gaps_signatures_and_invalid_directory_counts() {
+    let original = pe(&[(".text", b"kernel", 6)]);
+    let mut gapped = original.clone();
+    gapped.splice(1024..1024, [0; 512]);
+    gapped[412..416].copy_from_slice(&1536u32.to_le_bytes());
+    assert!(
+        measurement(&gapped)
+            .unwrap_err()
+            .to_string()
+            .contains("gapped")
     );
+    for (at, value) in [(296, 512), (300, 32), (260, 4), (260, 17), (260, u32::MAX)] {
+        let mut malformed = original.clone();
+        malformed[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        assert!(measurement(&malformed).is_err(), "offset {at}");
+    }
+}
+
+#[test]
+#[ignore = "native EFI kernel artifact and NODEKIT_TEST_KERNEL required"]
+fn real_native_efi_preserves_exact_kernel_bytes() {
+    let path = std::env::var_os("NODEKIT_TEST_KERNEL").expect("fixture kernel");
+    let kernel = std::fs::read(path).unwrap();
+    verify(&kernel, &kernel).unwrap();
+    let measured = measurement(&kernel).unwrap();
+    println!("kernel PE/COFF SHA-384: {measured:02x?}");
+    let mut corrupt = kernel.clone();
+    let end = corrupt.len() - 1;
+    corrupt[end] ^= 1;
+    assert!(verify(&corrupt, &kernel).is_err());
+    assert_ne!(measurement(&corrupt).unwrap(), measured);
 }

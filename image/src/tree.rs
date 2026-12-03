@@ -1,19 +1,18 @@
-//! Explicit guest filesystem trees. Component payloads may contain regular files
-//! only; links and devices are created exclusively by the assembly recipe.
+//! Explicit guest filesystem trees. Components supply regular files only;
+//! the assembly recipe alone declares links, devices and guest metadata.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, File, FileTimes},
     os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     time::{Duration, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
-
 use crate::{
     components::{Artifact, Payload},
     recipe::sha256,
 };
+use anyhow::{Result, ensure};
 
 pub const EPOCH: u64 = 1;
 
@@ -40,7 +39,7 @@ impl Tree {
     pub fn add(&mut self, path: &str, mode: u32, content: Content) -> Result<()> {
         safe_path(path)?;
         if let Content::Symlink(target) = &content {
-            safe_path(target.strip_prefix('/').unwrap_or(target))?;
+            link_destination(path, target)?;
         }
         ensure!(mode & !0o1777 == 0, "privileged guest mode: {path}");
         if let Some((parent, _)) = path.rsplit_once('/') {
@@ -96,13 +95,11 @@ impl Tree {
                     symlink(target, &destination)?;
                     continue;
                 }
-                // gen_init_cpio encodes device metadata; no host mknod is needed.
+                // Device metadata is written inside the image, never on the host.
                 Content::Character(_, _) => continue,
             }
             fs::set_permissions(&destination, fs::Permissions::from_mode(node.mode))?;
         }
-        // Source-file mtimes are consumed by gen_init_cpio. Normalize after all
-        // writes; guest ownership is fixed by the archive generator.
         for (path, node) in &self.nodes {
             if matches!(node.content, Content::Directory | Content::File(_)) {
                 let time = UNIX_EPOCH + Duration::from_secs(EPOCH);
@@ -110,122 +107,6 @@ impl Tree {
                     .set_times(FileTimes::new().set_accessed(time).set_modified(time))?;
             }
         }
-        Ok(())
-    }
-
-    pub fn cpio_spec(&self, source: &Path) -> Result<String> {
-        let base = source.to_str().context("non-UTF8 staging path")?;
-        ensure!(
-            !base.chars().any(char::is_whitespace),
-            "whitespace in cpio source path"
-        );
-        let mut out = String::new();
-        for (path, node) in &self.nodes {
-            let mode = node.mode;
-            let line = match &node.content {
-                Content::Directory => format!("dir /{path} {mode:o} 0 0\n"),
-                Content::File(_) => format!("file /{path} {base}/{path} {mode:o} 0 0\n"),
-                Content::Symlink(target) => format!("slink /{path} {target} {mode:o} 0 0\n"),
-                Content::Character(major, minor) => {
-                    format!("nod /{path} {mode:o} 0 0 c {major} {minor}\n")
-                }
-            };
-            out.push_str(&line);
-        }
-        Ok(out)
-    }
-
-    #[cfg(test)]
-    pub fn verify_extracted(&self, root: &Path) -> Result<()> {
-        let mut actual = BTreeMap::new();
-        collect(root, root, &mut actual)?;
-        let expected: BTreeMap<_, _> = self
-            .nodes
-            .iter()
-            .map(|(path, node)| (path.clone(), node.content.clone()))
-            .collect();
-        ensure!(actual == expected, "extracted filesystem content mismatch");
-        Ok(())
-    }
-
-    /// Independently inspect newc metadata/content, without extracting device
-    /// nodes or following archive paths on the build host.
-    pub fn verify_cpio(&self, bytes: &[u8]) -> Result<()> {
-        let mut position = 0usize;
-        let mut actual = BTreeMap::new();
-        let mut inodes = BTreeSet::new();
-        loop {
-            let header = take(bytes, &mut position, 110)?;
-            ensure!(&header[..6] == b"070701", "expected newc archive");
-            let fields: Vec<u32> = header[6..]
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|part| Ok(u32::from_str_radix(std::str::from_utf8(part)?, 16)?))
-                .collect::<Result<_>>()?;
-            let name = take(bytes, &mut position, fields[11] as usize)?;
-            ensure!(name.last() == Some(&0), "invalid cpio name");
-            let name = std::str::from_utf8(&name[..name.len() - 1])?;
-            padding(bytes, &mut position, 4)?;
-            let data = take(bytes, &mut position, fields[6] as usize)?;
-            padding(bytes, &mut position, 4)?;
-            if name == "TRAILER!!!" {
-                ensure!(
-                    data.is_empty() && bytes[position..].iter().all(|b| *b == 0),
-                    "invalid cpio trailer"
-                );
-                break;
-            }
-            let path = name.strip_prefix('/').unwrap_or(name);
-            safe_path(path)?;
-            ensure!(
-                fields[2] == 0 && fields[3] == 0 && u64::from(fields[5]) == EPOCH,
-                "cpio ownership/time mismatch"
-            );
-            ensure!(
-                inodes.insert(fields[0]) && fields[12] == 0,
-                "unexpected cpio inode/checksum"
-            );
-            let directory = fields[1] & 0o170_000 == 0o040_000;
-            ensure!(
-                fields[4] == if directory { 2 } else { 1 },
-                "unexpected cpio hard links"
-            );
-            let content = match fields[1] & 0o170_000 {
-                0o040_000 => {
-                    ensure!(data.is_empty(), "directory with data");
-                    Content::Directory
-                }
-                0o100_000 => Content::File(data.to_vec()),
-                // The pinned kernel generator includes a terminating NUL for
-                // symlink bodies (unlike some other newc writers).
-                0o120_000 => {
-                    let target = data
-                        .strip_suffix(&[0])
-                        .context("unterminated cpio symlink")?;
-                    ensure!(!target.contains(&0), "embedded NUL in symlink");
-                    Content::Symlink(std::str::from_utf8(target)?.into())
-                }
-                0o020_000 => {
-                    ensure!(data.is_empty(), "device with data");
-                    Content::Character(fields[9], fields[10])
-                }
-                _ => anyhow::bail!("unexpected cpio entry type"),
-            };
-            ensure!(
-                actual
-                    .insert(
-                        path.to_owned(),
-                        Node {
-                            mode: fields[1] & 0o7777,
-                            content
-                        }
-                    )
-                    .is_none(),
-                "duplicate cpio path"
-            );
-        }
-        ensure!(actual == self.nodes, "cpio payload mismatch");
         Ok(())
     }
 }
@@ -246,65 +127,55 @@ pub fn read_file(root: &Path, relative: &str, expected: &Artifact) -> Result<Vec
     Ok(bytes)
 }
 
-fn safe_path(path: &str) -> Result<()> {
+pub fn safe_path(path: &str) -> Result<()> {
     ensure!(
         !path.is_empty()
-            && path.len() <= 240
+            && path.len() <= 4096
+            && !path.starts_with('/')
             && path
                 .split('/')
-                .all(|p| !p.is_empty() && p != "." && p != "..")
+                .all(|part| !part.is_empty() && part.len() <= 255 && part != "." && part != "..")
             && path
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/._+-".contains(&b)),
+                .all(|c| c.is_ascii_alphanumeric() || b"/._+-[]@,".contains(&c)),
         "unsafe guest path: {path}"
     );
     Ok(())
 }
 
-#[cfg(test)]
-fn collect(root: &Path, directory: &Path, actual: &mut BTreeMap<String, Content>) -> Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        let relative = path
-            .strip_prefix(root)?
-            .to_str()
-            .context("non-UTF8 extracted path")?
-            .to_owned();
-        safe_path(&relative)?;
-        let kind = fs::symlink_metadata(&path)?.file_type();
-        let content = if kind.is_symlink() {
-            Content::Symlink(
-                fs::read_link(&path)?
-                    .to_str()
-                    .context("non-UTF8 link")?
-                    .into(),
-            )
-        } else if kind.is_dir() {
-            collect(root, &path, actual)?;
-            Content::Directory
-        } else {
-            ensure!(kind.is_file(), "unexpected extracted special file");
-            Content::File(fs::read(&path)?)
-        };
-        actual.insert(relative, content);
-    }
-    Ok(())
-}
-
-fn take<'a>(bytes: &'a [u8], position: &mut usize, count: usize) -> Result<&'a [u8]> {
-    let end = position.checked_add(count).context("cpio size overflow")?;
-    let result = bytes.get(*position..end).context("truncated cpio")?;
-    *position = end;
-    Ok(result)
-}
-
-fn padding(bytes: &[u8], position: &mut usize, alignment: usize) -> Result<()> {
-    let count = (alignment - *position % alignment) % alignment;
+/// Validate original link text without rewriting it (NAR hashes bind the text).
+/// Normalization is only for checking its destination; parent traversal may not
+/// escape the guest root. A closed runtime index additionally checks membership
+/// and resolves intermediate links before any entry reaches assembly.
+pub fn link_destination(path: &str, target: &str) -> Result<String> {
+    safe_path(path)?;
     ensure!(
-        take(bytes, position, count)?.iter().all(|b| *b == 0),
-        "invalid cpio padding"
+        !target.is_empty()
+            && target.len() <= 4096
+            && target
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/._+-[]@,".contains(&c)),
+        "unsafe guest link target"
     );
-    Ok(())
+    let mut parts: Vec<_> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        path.rsplit_once('/')
+            .map_or_else(Vec::new, |(parent, _)| parent.split('/').collect())
+    };
+    for part in target.strip_prefix('/').unwrap_or(target).split('/') {
+        match part {
+            "" => anyhow::bail!("empty guest link component"),
+            "." => {}
+            ".." => {
+                ensure!(parts.pop().is_some(), "guest link escapes root");
+            }
+            name => parts.push(name),
+        }
+    }
+    let destination = parts.join("/");
+    safe_path(&destination)?;
+    Ok(destination)
 }
 
 #[cfg(test)]
@@ -312,50 +183,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_only_identical_files_and_rejects_unsafe_paths_and_types() {
+    fn rejects_paths_modes_conflicts_and_parent_links() {
         let mut tree = Tree::default();
-        tree.file("lib/libc.so.6", 0o644, b"one").unwrap();
-        tree.file("lib/libc.so.6", 0o644, b"one").unwrap();
-        assert!(tree.file("lib/libc.so.6", 0o644, b"two").is_err());
-        assert!(tree.file("lib/libc.so.6", 0o755, b"one").is_err());
-        assert!(tree.file("lib", 0o644, b"one").is_err());
-        for name in [
-            "../escape",
+        for bad in [
+            "",
             "/absolute",
-            "etc/../passwd",
-            "etc//passwd",
-            "bad\ncommand",
-            "bad name",
+            "../escape",
+            "a/../b",
+            "a//b",
+            "a b",
+            "a\nb",
+            "a\"b",
+            "a/./b",
         ] {
-            assert!(tree.file(name, 0o644, b"one").is_err());
+            assert!(tree.text(bad, "x").is_err());
         }
-        assert!(tree.file("suid", 0o4755, b"one").is_err());
+        assert!(tree.file("setuid", 0o4755, b"x").is_err());
+        assert!(tree.text(&"x".repeat(256), "x").is_err());
         assert!(
             tree.add("bad-link", 0o777, Content::Symlink("../escape".into()))
                 .is_err()
         );
         assert!(
-            tree.add(
-                "bad-link",
-                0o777,
-                Content::Symlink("busybox\nfile /bad".into())
-            )
-            .is_err()
+            tree.add("bad-link", 0o777, Content::Symlink("x\ncommand".into()))
+                .is_err()
         );
+        tree.text("etc/config", "x").unwrap();
+        assert!(tree.text("etc/config", "different").is_err());
+        assert!(
+            tree.add("etc", 0o777, Content::Symlink("tmp".into()))
+                .is_err()
+        );
+        tree.add("link", 0o777, Content::Symlink("/etc/config".into()))
+            .unwrap();
+        assert!(tree.text("link/child", "x").is_err());
     }
 
     #[test]
-    fn detects_extra_extracted_files_and_never_follows_links() {
+    fn materializes_files_and_links_without_host_devices() {
+        let mut tree = Tree::default();
+        tree.file("bin/program", 0o755, b"program").unwrap();
+        tree.add("dev/null", 0o666, Content::Character(1, 3))
+            .unwrap();
+        tree.add("bin/link", 0o777, Content::Symlink("program".into()))
+            .unwrap();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
-        let mut tree = Tree::default();
-        tree.file("bin/busybox", 0o755, b"binary").unwrap();
-        tree.add("bin/sh", 0o777, Content::Symlink("busybox".into()))
-            .unwrap();
         tree.materialize(&root).unwrap();
-        tree.verify_extracted(&root).unwrap();
-        fs::write(root.join("extra"), b"extra").unwrap();
-        assert!(tree.verify_extracted(&root).is_err());
-        assert!(tree.verify_cpio(b"not an archive").is_err());
+        assert_eq!(fs::read(root.join("bin/program")).unwrap(), b"program");
+        assert_eq!(
+            fs::read_link(root.join("bin/link")).unwrap(),
+            Path::new("program")
+        );
+        assert!(!root.join("dev/null").exists());
+        assert_eq!(
+            fs::metadata(root.join("bin/program"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o755
+        );
     }
 }

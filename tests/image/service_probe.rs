@@ -28,14 +28,14 @@ fn main() {
     let role = if nodekit { "nodekit" } else { "ntpd" };
     let uid = if nodekit { 10001 } else { 10002 };
     let caps = if nodekit {
-        "0000000000000000"
+        "0000000000000400"
     } else {
         "0000000002000000"
     };
     assert_eq!(
         &args[1..],
         if nodekit {
-            vec!["idle"]
+            vec![]
         } else {
             vec!["-n", "-p", "162.159.200.1"]
         }
@@ -89,6 +89,10 @@ fn main() {
         assert!(!Path::new(path).exists(), "unexpected service path: {path}");
     }
     assert!(!Path::new(if nodekit { "/run/ntpd" } else { "/run/nodekit" }).exists());
+    // pivot_root is combined with dropped SYS_CHROOT/SYS_ADMIN, private mounts,
+    // closed outside-directory FDs, and protected access to PID 1's root.
+    assert!(fs::read_dir("/proc/1/root").is_err());
+    assert!(fs::read_dir("/proc/1/cwd").is_err());
     let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
     let mounts = mounts
         .lines()
@@ -107,6 +111,37 @@ fn main() {
         for flag in ["ro", "nosuid", "nodev"] {
             assert!(mounts[path].contains(&flag), "{path}: {flag}");
         }
+    }
+    if nodekit {
+        let slot = fs::metadata("/attestation").unwrap();
+        assert_eq!(
+            (slot.uid(), slot.gid(), slot.mode() & 0o7777),
+            (0, 10001, 0o750)
+        );
+        assert_eq!(fs::read_dir("/attestation").unwrap().count(), 4);
+        for attribute in ["inblob", "outblob", "provider", "generation"] {
+            let path = format!("/attestation/{attribute}");
+            let metadata = fs::metadata(&path).unwrap();
+            let input = attribute == "inblob";
+            assert_eq!(
+                (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+                (0, 10001, if input { 0o620 } else { 0o440 })
+            );
+            for flag in [if input { "rw" } else { "ro" }, "nosuid", "nodev", "noexec"] {
+                assert!(mounts[path.as_str()].contains(&flag), "{path}: {flag}");
+            }
+        }
+        assert!(fs::File::open("/attestation/inblob").is_err());
+        assert!(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/attestation/provider")
+                .is_err()
+        );
+        assert!(fs::write("/attestation/new-slot", b"denied").is_err());
+        assert_eq!(fs::read("/attestation/provider").unwrap(), b"tdx_guest\n");
+    } else {
+        assert!(!Path::new("/attestation").exists());
     }
     for path in [work.as_str(), "/tmp"] {
         for flag in ["rw", "nosuid", "nodev", "noexec"] {

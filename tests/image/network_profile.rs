@@ -62,7 +62,7 @@ fn dhcpcd_recipe_requirements_are_only_selected_for_dhcp() {
     let static_recipe = crate::prepare(&manifest).unwrap();
     manifest.assembly.network_profile = NetworkProfile::Dhcp;
     let dhcp_recipe = crate::prepare(&manifest).unwrap();
-    assert_eq!(static_recipe.dependencies, dhcp_recipe.dependencies);
+    assert_eq!(static_recipe.packages, dhcp_recipe.packages);
     manifest.components.dhcpcd.as_mut().unwrap().version = "10.3.0".into();
     assert!(crate::prepare(&manifest).is_err());
     manifest.assembly.network_profile = NetworkProfile::Static;

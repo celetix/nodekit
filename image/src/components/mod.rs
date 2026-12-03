@@ -3,10 +3,12 @@ pub mod dhcpcd;
 pub mod init;
 pub mod kernel;
 pub mod nodekit;
+pub mod runtime;
+pub mod setpriv;
+pub mod workspace;
 
 use std::{
     collections::BTreeMap,
-    env,
     fs::{self, File},
     io::{Read, Write},
     os::unix::fs::PermissionsExt,
@@ -72,15 +74,14 @@ fn check_config(requested: &str, resolved: &str) -> Result<()> {
 /// Preparation never needs a compiled artifact or executes a target tool.
 /// The composition root selects types; each implementation owns its recipe.
 pub struct Requirements {
-    pub dependencies: BTreeMap<String, String>,
     pub inputs: Vec<RecipeInput>,
     pub check_environment: EnvironmentCheck,
 }
 
 impl Requirements {
     pub fn of<C: Component>(pins: &C::Pins) -> Result<Self> {
+        C::validate_pins(pins)?;
         Ok(Self {
-            dependencies: C::dependencies(pins)?,
             inputs: C::implementation_inputs()
                 .iter()
                 .chain(C::config_inputs())
@@ -94,8 +95,10 @@ impl Requirements {
 pub trait Component {
     type Pins;
 
-    /// Exact Debian package names and versions from the manifest.
-    fn dependencies(pins: &Self::Pins) -> Result<BTreeMap<String, String>>;
+    /// Validate only component source/config policy, never environment package names.
+    fn validate_pins(_pins: &Self::Pins) -> Result<()> {
+        Ok(())
+    }
 
     /// Only code actually used by this implementation belongs in its key.
     fn implementation_inputs() -> Vec<RecipeInput>;
@@ -166,9 +169,13 @@ impl SourceIdentity {
 }
 
 pub struct BuildContext {
+    pub target: crate::Target,
     pub compiler: String,
+    pub workspace_sha256: String,
+    pub revision: String,
+    pub state: PathBuf,
     environment_sha256: String,
-    build_image: String,
+    closure_sha256: String,
     provenance: Provenance,
     pub cache: PathBuf,
     pub sources: recipe::Sources,
@@ -176,18 +183,22 @@ pub struct BuildContext {
 }
 
 impl BuildContext {
-    pub fn new(recipe: &recipe::Recipe, manifest: &[u8]) -> Result<Self> {
+    pub fn new(recipe: &recipe::Recipe, manifest: &[u8], job: &crate::nix::Job) -> Result<Self> {
         Ok(Self {
-            compiler: recipe.compiler.clone(),
-            environment_sha256: env::var("NODEKIT_ENVIRONMENT_SHA256")?,
-            build_image: env::var("NODEKIT_BUILD_IMAGE")?,
+            target: job.target,
+            compiler: crate::environment::inventory()?.tools["gcc"].clone(),
+            workspace_sha256: job.workspace_sha256.clone(),
+            revision: job.revision.clone(),
+            state: job.state.clone(),
+            environment_sha256: job.inputs_sha256.clone(),
+            closure_sha256: job.closure_sha256.clone(),
             provenance: Provenance {
                 manifest_sha256: recipe::sha256(manifest),
                 recipe_sha256: recipe.sources.hash(),
             },
-            cache: PathBuf::from("/target/components"),
+            cache: job.state.join("components"),
             sources: recipe.sources.clone(),
-            artifacts: PathBuf::from("/artifacts"),
+            artifacts: job.state.join("artifacts"),
         })
     }
 }
@@ -203,7 +214,7 @@ struct Inputs {
     config_sha256: String,
     implementation_sha256: String,
     environment_sha256: String,
-    build_image: String,
+    closure_sha256: String,
     compiler: String,
 }
 
@@ -219,7 +230,7 @@ impl Inputs {
             config_sha256: recipe::sha256(component.config().as_bytes()),
             implementation_sha256: recipe::component_hash(&C::implementation_inputs()),
             environment_sha256: context.environment_sha256.clone(),
-            build_image: context.build_image.clone(),
+            closure_sha256: context.closure_sha256.clone(),
             compiler: context.compiler.clone(),
         }
     }
@@ -287,8 +298,7 @@ impl Dependency {
     }
 
     pub fn read(&self, file: &str) -> Result<Vec<u8>> {
-        let path = self.file(file)?;
-        let bytes = fs::read(path)?;
+        let bytes = fs::read(self.file(file)?)?;
         ensure!(
             recipe::sha256(&bytes) == self.files[file].sha256,
             "changed dependency bytes"
@@ -562,11 +572,12 @@ mod kconfig_tests;
 mod network_build_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::Cell;
 
     struct Fixture {
+        name: &'static str,
         pin: SourcePins,
         calls: Cell<u32>,
         fail: bool,
@@ -575,16 +586,12 @@ mod tests {
     impl Component for Fixture {
         type Pins = ();
 
-        fn dependencies((): &()) -> Result<BTreeMap<String, String>> {
-            Ok(BTreeMap::new())
-        }
-
         fn implementation_inputs() -> Vec<RecipeInput> {
             vec![("fixture.rs", b"fixture-v1")]
         }
 
         fn name(&self) -> &'static str {
-            "fixture"
+            self.name
         }
         fn source(&self) -> SourceIdentity {
             SourceIdentity::archive(&self.pin)
@@ -613,18 +620,22 @@ mod tests {
     fn fixture(root: &Path) -> (Fixture, BuildContext) {
         (
             Fixture {
+                name: "fixture",
                 pin: SourcePins {
                     version: "1.0.0".into(),
                     sha256: "a".repeat(64),
-                    dependencies: BTreeMap::new(),
                 },
                 calls: Cell::new(0),
                 fail: false,
             },
             BuildContext {
+                target: crate::Target::Node,
                 compiler: "gcc-14".into(),
                 environment_sha256: "e".repeat(64),
-                build_image: "image-a".into(),
+                closure_sha256: "closure-a".into(),
+                workspace_sha256: "workspace-a".into(),
+                revision: nodekit::TEST_REVISION.into(),
+                state: root.into(),
                 provenance: Provenance {
                     manifest_sha256: "m".into(),
                     recipe_sha256: "r".into(),
@@ -634,6 +645,113 @@ mod tests {
                 artifacts: root.join("artifacts"),
             },
         )
+    }
+
+    pub(crate) fn cache_fixture(root: &Path, name: &'static str) -> Result<Dependency> {
+        let (mut fixture, context) = fixture(root);
+        fixture.name = name;
+        let path = build(&fixture, &context)?;
+        Dependency::open(name, path)
+    }
+
+    #[test]
+    fn embedded_inputs_invalidate_runtime_keys_without_changing_other_producers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (unrelated, context) = fixture(dir.path());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let runtime = nodekit::Nodekit::load(root, "gcp", nodekit::TEST_REVISION).unwrap();
+        let original = Inputs::new(&runtime, &context).key().unwrap();
+        let unchanged = Inputs::new(&unrelated, &context).key().unwrap();
+        [
+            ("native", nodekit::TEST_REVISION),
+            ("gcp", "0123456789abcdef0123456789abcdef01234567"),
+        ]
+        .into_iter()
+        .try_for_each(|(provider, revision)| -> Result<()> {
+            let changed = nodekit::Nodekit::load(root, provider, revision)?;
+            assert_eq!(runtime.source_hash(), changed.source_hash());
+            assert_ne!(original, Inputs::new(&changed, &context).key()?);
+            assert_eq!(unchanged, Inputs::new(&unrelated, &context).key()?);
+            Ok(())
+        })
+        .unwrap();
+
+        runtime.stage(dir.path(), &context.sources).unwrap();
+        let manifest = dir.path().join("manifest.toml");
+        let mut bytes = fs::read(&manifest).unwrap();
+        bytes.extend_from_slice(b"\n# changed embedded bytes\n");
+        fs::write(manifest, bytes).unwrap();
+        let changed = nodekit::Nodekit::load(dir.path(), "gcp", nodekit::TEST_REVISION).unwrap();
+        assert_ne!(runtime.source_hash(), changed.source_hash());
+        assert_ne!(original, Inputs::new(&changed, &context).key().unwrap());
+    }
+
+    #[test]
+    fn gcp_checks_firmware_profile_and_requires_measurable_artifacts() {
+        use crate::providers::{
+            Format, Provider,
+            gcp::{Gcp, Inputs},
+        };
+        use sha2::Sha384;
+
+        let firmware = include_bytes!("../../../tests/image/fixtures/tdvf-mrtd.fd").to_vec();
+        let mut inputs = Inputs {
+            firmware_sha384: Sha384::digest(&firmware).into(),
+            firmware,
+            tcg2_present: false,
+            load_options: Vec::new(),
+            acpi: None,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut component, context) = fixture(dir.path());
+        component.name = "gcp-assembly";
+        // Only a receipt fixture; this does not package or boot a GCP image.
+        let path = build(&component, &context).unwrap();
+        let image = Dependency::open(component.name(), path.clone()).unwrap();
+        for format in [Format::IntelTdxV4, Format::IntelTdxV5] {
+            let error = Gcp::new(format)
+                .unwrap()
+                .measurements(&image, &inputs)
+                .unwrap_err();
+            assert!(error.to_string().contains("missing component file"));
+        }
+        inputs.tcg2_present = true;
+        assert!(
+            Gcp::new(Format::IntelTdxV4)
+                .unwrap()
+                .measurements(&image, &inputs)
+                .unwrap_err()
+                .to_string()
+                .contains("no-TCG2")
+        );
+        inputs.tcg2_present = false;
+        inputs.firmware_sha384[0] ^= 1;
+        assert!(
+            Gcp::new(Format::IntelTdxV4)
+                .unwrap()
+                .measurements(&image, &inputs)
+                .unwrap_err()
+                .to_string()
+                .contains("firmware SHA-384 mismatch")
+        );
+        inputs.firmware_sha384 = Sha384::digest([]).into();
+        inputs.firmware.clear();
+        assert!(
+            Gcp::new(Format::IntelTdxV4)
+                .unwrap()
+                .measurements(&image, &inputs)
+                .unwrap_err()
+                .to_string()
+                .contains("truncated OVMF footer")
+        );
+        fs::write(path.join("result"), "corrupt").unwrap();
+        assert!(
+            Gcp::new(Format::IntelTdxV4)
+                .unwrap()
+                .measurements(&image, &inputs)
+                .is_err()
+        );
     }
 
     #[test]
@@ -661,7 +779,7 @@ mod tests {
             "config_sha256",
             "implementation_sha256",
             "environment_sha256",
-            "build_image",
+            "closure_sha256",
             "compiler",
         ] {
             let mut value = toml::Value::try_from(&original).unwrap();
@@ -809,46 +927,23 @@ mod tests {
     }
 
     fn check_archive_requirements<C: Component<Pins = SourcePins>>(pin: &SourcePins) {
-        assert_eq!(
-            Requirements::of::<C>(pin).unwrap().dependencies,
-            pin.dependencies
-        );
-        let mut changed = SourcePins {
+        Requirements::of::<C>(pin).unwrap();
+        let changed = SourcePins {
             version: "999.0.0".into(),
             sha256: pin.sha256.clone(),
-            dependencies: pin.dependencies.clone(),
         };
-        assert!(Requirements::of::<C>(&changed).is_err());
-        changed.version.clone_from(&pin.version);
-        for name in pin.dependencies.keys() {
-            let version = changed.dependencies.remove(name).unwrap();
-            assert!(Requirements::of::<C>(&changed).is_err(), "{name}");
-            changed.dependencies.insert(name.clone(), version);
-        }
-        changed
-            .dependencies
-            .insert("unused-tool".into(), "1".into());
         assert!(Requirements::of::<C>(&changed).is_err());
     }
 
     #[test]
-    fn archive_implementations_own_supported_versions_and_exact_dependencies() {
+    fn archive_implementations_own_supported_versions_not_package_requirements() {
         let manifest =
             crate::manifest::Manifest::parse(include_bytes!("../../../manifest.toml")).unwrap();
         check_archive_requirements::<kernel::Kernel>(&manifest.components.kernel);
         check_archive_requirements::<busybox::BusyBox>(&manifest.components.busybox);
-        assert!(
-            Requirements::of::<init::Init>(&())
-                .unwrap()
-                .dependencies
-                .is_empty()
-        );
-        assert!(
-            Requirements::of::<nodekit::Nodekit>(&())
-                .unwrap()
-                .dependencies
-                .is_empty()
-        );
+        check_archive_requirements::<setpriv::Setpriv>(&manifest.components.setpriv);
+        Requirements::of::<init::Init>(&()).unwrap();
+        Requirements::of::<nodekit::Nodekit>(&()).unwrap();
     }
 
     #[test]
@@ -874,7 +969,15 @@ mod tests {
                 [true, true, true, false, true],
             ),
             ("image/src/elf.rs", [false, true, true, true, true]),
-            ("image/src/tree.rs", [false, false, false, false, true]),
+            ("image/src/tree.rs", [false, false, true, false, true]),
+            (
+                "image/src/components/runtime.rs",
+                [false, false, true, false, true],
+            ),
+            (
+                "image/src/components/init/ca.rs",
+                [false, false, true, false, true],
+            ),
             // Other variants' config files are staged, not included in a code key.
             ("image/config/busybox/dhcp.config", [false; 5]),
         ] {

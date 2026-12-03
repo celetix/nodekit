@@ -1,207 +1,292 @@
-use std::{collections::BTreeMap, env, process::Command};
-
-use anyhow::{Context, Result, ensure};
-
-use crate::{
-    apt,
-    manifest::{Manifest, is_sha256},
-    recipe::{self, Recipe, sha256},
+//! Effective build environment, installed only after source/closure verification.
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
 };
 
-pub fn verify(manifest: &Manifest, recipe: &Recipe, source: &[u8]) -> Result<()> {
-    ensure!(
-        cfg!(all(target_os = "linux", target_arch = "x86_64")),
-        "internal build mode requires Linux x86_64"
-    );
-    let expected_manifest = env::var("NODEKIT_MANIFEST_SHA256")
-        .context("internal mode must be started by the image launcher")?;
-    ensure!(
-        sha256(source) == expected_manifest,
-        "manifest changed while preparing Docker"
-    );
-    let expected_recipe = env::var("NODEKIT_RECIPE_SHA256")?;
-    ensure!(
-        recipe.sources.hash() == expected_recipe,
-        "recipe changed while preparing Docker"
-    );
-    // main compares this to the captured runtime snapshot before verification.
-    let workspace_hash = env::var("NODEKIT_WORKSPACE_SHA256")?;
-    ensure!(
-        is_sha256(&workspace_hash),
-        "invalid workspace source fingerprint"
-    );
-    let environment_hash = env::var("NODEKIT_ENVIRONMENT_SHA256")?;
-    let image_id = env::var("NODEKIT_BUILD_IMAGE")?;
-    ensure!(
-        is_sha256(&environment_hash),
-        "invalid environment fingerprint"
-    );
-    ensure!(
-        image_id.strip_prefix("sha256:").is_some_and(is_sha256),
-        "invalid build image ID"
-    );
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 
-    let build = &manifest.build;
-    let architecture = output(Command::new("dpkg").arg("--print-architecture"))?;
-    ensure!(
-        architecture.trim() == apt::ARCH,
-        "unexpected package architecture"
-    );
-    let packages = output(Command::new("dpkg-query").args([
-        "-W",
-        "-f=${Package}\t${Architecture}\t${Version}\t${db:Status-Status}\n",
-    ]))?;
-    let lock_hash = verify_packages(manifest, recipe, &packages)?;
+use crate::{
+    manifest::Manifest,
+    nix::{Inputs, Job},
+    recipe::{self, Recipe},
+};
 
-    let rust = output(Command::new("rustc").args(["--version", "--verbose"]))?;
-    ensure!(
-        rust.lines()
-            .any(|line| line == format!("release: {}", build.rust.version)),
-        "Rust version does not match manifest"
-    );
-    ensure!(
-        rust.lines()
-            .any(|line| line == format!("host: {}", recipe::RUST_HOST)),
-        "Rust host does not match manifest"
-    );
-    let cargo = output(Command::new("cargo").arg("--version"))?;
-    let compiler_path = format!("/usr/bin/{}", recipe.compiler);
-    let compiler = output(Command::new(&compiler_path).arg("--version"))?;
-    ensure!(
-        output(Command::new(&compiler_path).arg("-dumpmachine"))?.trim()
-            == recipe::RUST_HOST.replace("-unknown", ""),
-        "image compiler has an unexpected target"
-    );
-    ensure!(
-        output(Command::new(&compiler_path).arg("-dumpversion"))?.trim() == "14",
-        "image must provide the selected GCC 14 compiler"
-    );
-    let mut component_reports = String::new();
-    for (name, report) in recipe.check_components()? {
-        use std::fmt::Write;
-        writeln!(&mut component_reports, "[{name}]\n{report}")?;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolInventory {
+    pub roots: Vec<PathBuf>,
+    pub path: String,
+    pub tools: BTreeMap<String, String>,
+    pub certificate: PathBuf,
+}
+
+impl ToolInventory {
+    pub fn validate(&self, store_paths: &[PathBuf]) -> Result<()> {
+        for name in ["gcc", "rustc", "cargo", "bash"] {
+            ensure!(
+                self.tools.contains_key(name),
+                "missing environment tool: {name}"
+            );
+        }
+        for (name, value) in &self.tools {
+            ensure!(
+                !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
+                "invalid tool name"
+            );
+            let path = Path::new(value);
+            ensure!(
+                path.is_file() && within(path, store_paths)?,
+                "tool outside verified store: {name}"
+            );
+            ensure!(
+                fs::metadata(path)?.permissions().mode() & 0o111 != 0,
+                "tool is not executable: {name}"
+            );
+        }
+        for path in env::split_paths(&self.path)
+            .chain(self.roots.iter().cloned())
+            .chain([self.certificate.clone()])
+        {
+            ensure!(
+                path.is_absolute() && within(&path, store_paths)?,
+                "environment path outside closure: {}",
+                path.display()
+            );
+        }
+        Ok(())
     }
 
-    let mut rows = packages.lines().collect::<Vec<_>>();
-    rows.sort_unstable();
-    let report = format!(
-        "status: build environment verified\n\
-         manifest-sha256: {expected_manifest}\n\
-         recipe-source-sha256: {expected_recipe}\n\
-         workspace-source-sha256: {workspace_hash}\n\
-         environment-inputs-sha256: {environment_hash}\n\
-         docker-image: {image_id}\n\
-         apt-lock-sha256: {lock_hash}\n\
-         platform: {}\n\n\
-         [rust]\n{rust}\n\
-         [cargo]\n{cargo}\n\
-         [compiler]\n{compiler}\n\
-         {component_reports}\
-         [packages: name architecture version status]\n{}\n",
-        recipe::PLATFORM,
-        rows.join("\n")
-    );
+    pub fn stage_tools(&self, root: &Path, store_paths: &[PathBuf]) -> Result<()> {
+        self.validate(store_paths)?;
+        fs::create_dir(root)?;
+        for (name, source) in &self.tools {
+            std::os::unix::fs::symlink(source, root.join(name))?;
+        }
+        for name in ["sh", "bash", "env", "mount", "unshare", "cargo"] {
+            ensure!(
+                root.join(name).is_file(),
+                "missing required pinned tool: {name}"
+            );
+        }
+        Ok(())
+    }
 
-    // Publish only after verification. This is a build record, not an attestation
-    // or proof of bit-for-bit reproducibility. No guest artifacts are fabricated.
-    let mut pending = tempfile::NamedTempFile::new_in("/output")?;
-    std::io::Write::write_all(&mut pending, report.as_bytes())?;
-    pending.persist("/output/build-environment.txt")?;
-    println!("Build environment verified; preparing component builds.");
+    pub fn command(&self, name: &str) -> Command {
+        let executable = self.tools.get(name).map_or(name, String::as_str);
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .env("PATH", &self.path)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env("TZ", "UTC")
+            .env("SSL_CERT_FILE", &self.certificate)
+            .env("CURL_CA_BUNDLE", &self.certificate)
+            .env("GIT_SSL_CAINFO", &self.certificate)
+            .env("CARGO_HTTP_CAINFO", &self.certificate)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        command
+    }
+}
 
+fn within(path: &Path, roots: &[PathBuf]) -> Result<bool> {
+    // Some package outputs do not contain bin/. Validate the store root even for
+    // such PATH entries, while executable and library checks require real files.
+    let parent = path
+        .ancestors()
+        .find(|p| p.parent() == Some(Path::new("/nix/store")));
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    if !roots.iter().any(|r| r == parent) {
+        return Ok(false);
+    }
+    if path.exists() {
+        let actual = path.canonicalize()?;
+        return Ok(roots.iter().any(|r| actual.starts_with(r)));
+    }
+    Ok(true)
+}
+
+struct Installed {
+    tools: ToolInventory,
+    store_paths: Vec<PathBuf>,
+    variables: BTreeMap<String, String>,
+}
+
+static INSTALLED: OnceLock<Installed> = OnceLock::new();
+
+pub fn install(
+    tools: ToolInventory,
+    store_paths: Vec<PathBuf>,
+    state: &Path,
+    from_shell: bool,
+) -> Result<()> {
+    tools.validate(&store_paths)?;
+    let mut variables = BTreeMap::new();
+    if from_shell {
+        // Only the generated, host-scrubbed stdenv may supply wrapper/hook values.
+        // Do not forward arbitrary CARGO_*, RUST*, LD_* or user startup settings.
+        for (key, value) in env::vars() {
+            if key.starts_with("NIX_CFLAGS_COMPILE")
+                || key.starts_with("NIX_LDFLAGS")
+                || key.starts_with("NIX_HARDENING_ENABLE")
+                || key.starts_with("NIX_CC_WRAPPER_TARGET")
+                || key.starts_with("NIX_BINTOOLS_WRAPPER_TARGET")
+                || [
+                    "NIX_CC",
+                    "NIX_BINTOOLS",
+                    "PKG_CONFIG_PATH",
+                    "PKG_CONFIG_FOR_BUILD",
+                    "PKG_CONFIG",
+                    "CONFIG_SHELL",
+                ]
+                .contains(&key.as_str())
+            {
+                for suffix in value.split("/nix/store/").skip(1) {
+                    let name = suffix
+                        .split(|c: char| {
+                            c == '/' || c == ':' || c == '\'' || c == '"' || c.is_whitespace()
+                        })
+                        .next()
+                        .unwrap_or_default();
+                    ensure!(
+                        within(&Path::new("/nix/store").join(name), &store_paths)?,
+                        "shell references an unlocked store input in {key}"
+                    );
+                }
+                variables.insert(key, value);
+            }
+        }
+    }
+    for (key, value) in [
+        ("HOME", state.join("home").display().to_string()),
+        ("TMPDIR", state.join("tmp").display().to_string()),
+        ("SHELL", tools.tools["bash"].clone()),
+        ("CONFIG_SHELL", tools.tools["bash"].clone()),
+    ] {
+        variables.insert(key.into(), value);
+    }
+    fs::create_dir_all(state.join("home"))?;
+    fs::create_dir_all(state.join("tmp"))?;
+    INSTALLED
+        .set(Installed {
+            tools,
+            store_paths,
+            variables,
+        })
+        .map_err(|_| anyhow::anyhow!("environment already installed"))?;
     Ok(())
 }
 
-fn verify_packages(manifest: &Manifest, recipe: &Recipe, packages: &str) -> Result<String> {
-    package_versions(packages)?;
-    let lock = apt::locked(manifest, recipe)?;
-    let mut full = packages
-        .lines()
-        .map(|line| {
-            line.strip_suffix("\tinstalled")
-                .context("non-installed package in build environment")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    full.sort_unstable();
-    let inventory = format!("{}\n", full.join("\n"));
-    let base = std::fs::read_to_string("/usr/local/share/nodekit/base-packages.tsv")?;
-    lock.verify_installed(&base, &inventory)?;
-    ensure!(
-        std::fs::read_to_string("/usr/local/share/nodekit/build-packages.tsv")? == inventory,
-        "package inventory changed after installation"
-    );
-    let lock_hash = lock.digest()?;
-    ensure!(
-        std::fs::read_to_string("/usr/local/share/nodekit/apt-lock.sha256")?
-            == format!("{lock_hash}\n"),
-        "build image contains a different APT lock"
-    );
-    // locked() checks the logical requirements against Debian roots; the full
-    // image-plus-lock inventory check above checks their exact installed versions.
-    Ok(lock_hash)
+pub fn contains(path: &Path) -> bool {
+    INSTALLED
+        .get()
+        .is_some_and(|installed| within(path, &installed.store_paths).unwrap_or(false))
 }
 
-fn output(command: &mut Command) -> Result<String> {
-    let result = command
-        .output()
-        .with_context(|| format!("execute {command:?}"))?;
-    ensure!(
-        result.status.success(),
-        "{command:?} failed: {}\n{}",
-        result.status,
-        String::from_utf8_lossy(&result.stderr)
-    );
-
-    String::from_utf8(result.stdout).context("tool output is not UTF-8")
+pub fn inventory() -> Result<&'static ToolInventory> {
+    INSTALLED
+        .get()
+        .map(|i| &i.tools)
+        .context("verified environment is not installed")
 }
 
-fn package_versions(text: &str) -> Result<BTreeMap<String, String>> {
-    let mut packages = BTreeMap::new();
-    for line in text.lines() {
-        let fields = line.split('\t').collect::<Vec<_>>();
-        ensure!(fields.len() == 4, "malformed dpkg-query output");
-        if fields[3] != "installed" {
-            continue;
-        }
+pub fn tool(name: &str) -> Command {
+    if let Some(installed) = INSTALLED.get() {
+        let mut command = installed.tools.command(name);
+        command.envs(&installed.variables);
+        return command;
+    }
+    // Unit fixtures may probe native tools without claiming an approved image
+    // environment. The production executable has no ambient PATH fallback.
+    #[cfg(test)]
+    {
+        let mut command = Command::new(name);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC");
+        command
+    }
+    #[cfg(not(test))]
+    Command::new("/__nodekit_verified_environment_missing__")
+}
+
+pub fn verify(manifest: &Manifest, recipe: &Recipe, bytes: &[u8], job: &Job) -> Result<()> {
+    ensure!(
+        cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        "internal build requires native x86_64 Linux"
+    );
+    ensure!(
+        fs::read_link("/proc/self/ns/net")? != job.parent_net_namespace,
+        "build network namespace was not isolated"
+    );
+    for (path, tool) in [
+        ("/bin/sh", "sh"),
+        ("/usr/bin/env", "env"),
+        ("/usr/sbin/mke2fs", "mke2fs"),
+    ] {
         ensure!(
-            fields[1] == apt::ARCH || fields[1] == "all",
-            "unexpected package architecture"
-        );
-        ensure!(
-            packages
-                .insert(fields[0].to_owned(), fields[2].to_owned())
-                .is_none(),
-            "duplicate package name in build environment"
+            Path::new(path).canonicalize()?
+                == job.state.join("tool-bin").join(tool).canonicalize()?,
+            "host tool facade is not installed: {path}"
         );
     }
-
-    Ok(packages)
+    ensure!(
+        env::current_dir()?.canonicalize()? == job.workspace.canonicalize()?,
+        "wrong source snapshot"
+    );
+    ensure!(
+        recipe::sha256(bytes) == job.manifest_sha256 && recipe.sources.hash() == job.recipe_sha256,
+        "source changed while preparing Nix environment"
+    );
+    let inputs = Inputs::new(manifest, recipe)?;
+    let lock = inputs.check_lock(manifest)?;
+    ensure!(
+        lock.inputs_sha256 == job.inputs_sha256 && lock.closure_sha256 == job.closure_sha256,
+        "wrong job lock"
+    );
+    let shell_inventory = env::var("NODEKIT_TOOL_INVENTORY")
+        .context("internal build must be launched by nix develop")?;
+    ensure!(
+        Path::new(&shell_inventory) == job.inventory,
+        "wrong Nix shell inventory"
+    );
+    let tools: ToolInventory = serde_json::from_slice(&fs::read(&job.inventory)?)?;
+    install(tools, job.store_paths.clone(), &job.state, true)?;
+    let rust = crate::source::capture(tool("rustc").args(["--version", "--verbose"]))?;
+    ensure!(
+        rust.lines()
+            .any(|l| l == format!("host: {}", recipe::RUST_HOST)),
+        "unexpected Rust toolchain"
+    );
+    let compiler = &inventory()?.tools["gcc"];
+    ensure!(
+        crate::source::capture(tool(compiler).arg("-dumpmachine"))?.trim() == recipe::RUST_HOST,
+        "unexpected GCC target"
+    );
+    let reports = recipe.check_components()?;
+    let report = json_report(job, &rust, &reports)?;
+    fs::write(job.state.join("environment/build-environment.json"), report)?;
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn package_inventory_excludes_removed_packages_and_keeps_epochs() {
-        let packages = package_versions(
-            "bison\tamd64\t2:3.8.2+dfsg-1+b2\tinstalled\n\
-             ca-certificates\tall\t20250419\tinstalled\n\
-             removed\tamd64\t1\tconfig-files\n",
-        )
-        .unwrap();
-        assert_eq!(packages.len(), 2);
-        assert_eq!(packages["bison"], "2:3.8.2+dfsg-1+b2");
-    }
-
-    #[test]
-    fn rejects_malformed_ambiguous_and_wrong_architecture_inventory() {
-        for text in [
-            "gcc\t14\n",
-            "gcc\tarm64\t14\tinstalled\n",
-            "gcc\tamd64\t14\tinstalled\ngcc\tamd64\t15\tinstalled\n",
-        ] {
-            assert!(package_versions(text).is_err());
-        }
-    }
+fn json_report(job: &Job, rust: &str, reports: &BTreeMap<&str, String>) -> Result<Vec<u8>> {
+    let installed = INSTALLED.get().context("missing environment")?;
+    Ok(serde_json::to_vec_pretty(&serde_json::json!({
+        "status":"verified-build-environment-not-guest-attestation", "nixVersion":job.nix_version,
+        "target":job.target,
+        "manifestSha256":job.manifest_sha256, "recipeSha256":job.recipe_sha256,
+        "inputsSha256":job.inputs_sha256, "closureSha256":job.closure_sha256,
+        "rust":rust, "tools":installed.tools, "variables":installed.variables, "components":reports,
+    }))?)
 }

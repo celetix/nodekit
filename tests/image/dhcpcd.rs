@@ -6,7 +6,7 @@ use crate::manifest::{Manifest, NetworkProfile};
 fn reviewed_build_is_static_pie_without_plugins_or_privsep() {
     let manifest = Manifest::parse(include_bytes!("../../manifest.toml")).unwrap();
     let pins = manifest.components.dhcpcd.as_ref().unwrap();
-    assert!(Dhcpcd::dependencies(pins).unwrap().is_empty());
+    Dhcpcd::validate_pins(pins).unwrap();
     assert!(LDFLAGS.contains("-static-pie"));
     for flag in [
         "--disable-privsep",
