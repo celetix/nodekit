@@ -51,6 +51,8 @@ impl Metadata {
 // not retain the TLS connection or expose the exporter to application callers.
 pub struct SessionRoot(Zeroizing<[u8; 32]>);
 
+pub mod input;
+
 impl SessionRoot {
     /// Derive a stable data key without exporting the root or binding it to one Node.
     /// # Errors
