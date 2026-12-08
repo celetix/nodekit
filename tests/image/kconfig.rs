@@ -2,7 +2,7 @@ use super::{check_config, config_values};
 
 #[test]
 fn tdx_seed_keeps_kvm_guest_x2apic_support_without_host_kvm() {
-    let seed = config_values(include_str!("../../image/config/kernel.config")).unwrap();
+    let seed = config_values(include_str!("../../image/config/kernel/base.config")).unwrap();
     for name in [
         "CONFIG_HYPERVISOR_GUEST",
         "CONFIG_PARAVIRT",
