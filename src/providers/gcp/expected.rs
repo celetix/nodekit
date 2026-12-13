@@ -5,6 +5,48 @@ use serde::{Deserialize, Serialize};
 pub const FIRMWARE_SHA384: &str = "624ac419f063f0d17a261e6ba512174cd174194ffd06e72531dce3514ec7e148aa876331b95dfa20cd4341004b280fb1";
 pub const PROFILE: &str = "gcp-image-expectations-v1";
 
+/// Exact boot inventory for diskless measurement, in digest order.
+pub const PAYLOAD: [&str; 4] = ["bzImage", "cmdline.txt", "initrd.gz", "kernel.config"];
+
+/// Bind each filename, byte count and lowercase SHA-256 in a fixed order.
+/// This is an inventory checksum, not the approval key or a Quote verdict.
+#[must_use]
+pub fn payload_hash(files: [(u64, String); PAYLOAD.len()]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"nodekit:gcp-payload:v3\0");
+    for (name, (bytes, digest)) in PAYLOAD.into_iter().zip(files) {
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update(bytes.to_be_bytes());
+        hash.update(digest.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// Check the exact store basename, not a convenience link, arbitrary store
+/// path or a receipt from the opposite role. NAR verification is separate.
+#[must_use]
+pub fn boot_output(path: &std::path::Path, role: &str, key: &str) -> bool {
+    let Some((hash, name)) = path
+        .to_str()
+        .and_then(|p| p.strip_prefix("/nix/store/"))
+        .and_then(|p| p.split_once('-'))
+    else {
+        return false;
+    };
+    matches!(role, "node" | "ca")
+        && key.len() == 64
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        && hash.len() == 32
+        && hash
+            .bytes()
+            .all(|c| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&c))
+        && name == format!("nodekit-native-{role}-{key}")
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expected {
