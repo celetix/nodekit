@@ -16,6 +16,7 @@ pub mod attestation;
 pub mod binding;
 pub mod certificate;
 pub mod https;
+pub mod model;
 pub mod providers;
 pub mod session;
 mod task;
