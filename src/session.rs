@@ -52,6 +52,7 @@ impl Metadata {
 pub struct SessionRoot(Zeroizing<[u8; 32]>);
 
 pub mod input;
+pub mod output;
 
 impl SessionRoot {
     /// Derive a stable data key without exporting the root or binding it to one Node.
