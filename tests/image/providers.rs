@@ -1,7 +1,8 @@
 use std::{fs, path::Path};
 
 use super::*;
-use crate::{Profile, Selection, Target, arguments, manifest::Manifest, recipe::Recipe};
+use crate::{Command, Profile, Target, manifest::Manifest, recipe::Sources};
+use clap::Parser as _;
 
 const MANIFEST: &[u8] = include_bytes!("../../manifest.toml");
 
@@ -38,14 +39,9 @@ fn gcp_selects_its_supported_recipe_before_building() {
     for format in [Format::IntelTdxV4, Format::IntelTdxV5] {
         let provider = gcp::Gcp::new(format).unwrap();
         assert_eq!(provider.format(), format);
-        let requirements = provider.requirements(&manifest, Target::Node).unwrap();
-        let recipe = Recipe::resolve(&manifest.build, &requirements).unwrap();
-        crate::nix::Inputs::new(&manifest, &recipe).unwrap();
-        recipes.push(recipe);
+        recipes.push(crate::nix::Inputs::new(&manifest).unwrap().digest);
     }
-    // Quote structure versions do not inherently change the guest recipe.
-    assert_eq!(recipes[0].sources.hash(), recipes[1].sources.hash());
-    assert_eq!(recipes[0].packages, recipes[1].packages);
+    assert_eq!(recipes[0], recipes[1]);
     for format in [
         Format::AmdSevSnpV3,
         Format::AmdSevSnpV4,
@@ -62,21 +58,15 @@ fn gcp_selects_its_supported_recipe_before_building() {
 
 #[test]
 fn provider_recipe_stages_complete_sources_and_detects_drift() {
-    let manifest = Manifest::parse(MANIFEST).unwrap();
-    let provider = gcp::Gcp::new(Format::IntelTdxV5).unwrap();
-    let recipe = Recipe::resolve(
-        &manifest.build,
-        &provider.requirements(&manifest, Target::Node).unwrap(),
-    )
-    .unwrap();
+    let sources = Sources::new();
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    recipe.sources.verify(workspace).unwrap();
+    sources.verify(workspace).unwrap();
     let staged = tempfile::tempdir().unwrap();
-    recipe.sources.stage(staged.path()).unwrap();
-    recipe.sources.verify(staged.path()).unwrap();
+    sources.stage(staged.path()).unwrap();
+    sources.verify(staged.path()).unwrap();
     assert!(!staged.path().join("image/src/gcp_uefi.rs").exists());
     for name in [
-        "image/src/build.rs",
+        "image/nix/linux.nix",
         "image/src/target.rs",
         "image/src/providers/mod.rs",
         "image/src/providers/gcp/mod.rs",
@@ -98,63 +88,55 @@ fn provider_recipe_stages_complete_sources_and_detects_drift() {
         let original = fs::read(&path).unwrap();
         assert_eq!(original, fs::read(workspace.join(name)).unwrap());
         fs::write(&path, b"changed").unwrap();
-        assert!(recipe.sources.verify(staged.path()).is_err(), "{name}");
+        assert!(sources.verify(staged.path()).is_err(), "{name}");
         fs::write(path, original).unwrap();
     }
 }
 
 #[test]
-fn cli_preserves_legacy_commands_and_rejects_unsupported_selections() {
-    let parse =
-        |args: &[&str]| arguments(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
-    for args in [vec![], vec!["lock"], vec!["lock", "--unlock"]] {
-        assert_eq!(parse(&args).unwrap(), (false, Selection::default()));
+fn cli_requires_explicit_role_and_rejects_legacy_commands() {
+    assert!(matches!(
+        Command::try_parse_from(["image", "lock"]),
+        Ok(Command::Lock)
+    ));
+    for args in [
+        "image",
+        "image build",
+        "image build CA",
+        "image lock --unlock",
+        "image --target ca",
+        "image prepare",
+        "image prepare-ca",
+        "image prepare-local",
+        "image build node --profile gcp",
+        "image build node --provider gcp-uefi",
+        "image build ca --format intel-tdx-v6",
+        "image build ca --provider gcp --provider native",
+    ] {
+        assert!(
+            Command::try_parse_from(args.split_whitespace()).is_err(),
+            "{args}"
+        );
     }
-    let (_, selected) = parse(&["--profile", "gcp"]).unwrap();
-    assert_eq!(selected.profile, Profile::Gcp);
-    assert_eq!(selected.profile.as_str(), "gcp");
-    assert_eq!(selected.target, Target::Node);
+    assert!(Profile::Native.provider(Some(Format::IntelTdxV4)).is_err());
+    assert!(Profile::Gcp.provider(Some(Format::AmdSevSnpV5)).is_err());
     assert_eq!(
-        selected
-            .profile
-            .provider(selected.format)
-            .unwrap()
-            .unwrap()
-            .format(),
+        Profile::Gcp.provider(None).unwrap().unwrap().format(),
         Format::IntelTdxV4
     );
-    let (_, selected) = parse(&["--profile", "gcp", "--format", "intel-tdx-v5"]).unwrap();
-    assert_eq!(
-        selected
-            .profile
-            .provider(selected.format)
-            .unwrap()
-            .unwrap()
-            .format(),
-        Format::IntelTdxV5
-    );
-    let (_, selected) = parse(&["--profile", "gcp", "--format", "amd-sev-snp-v5"]).unwrap();
-    assert!(selected.profile.provider(selected.format).is_err());
-    let (_, selected) = parse(&["--profile", "native", "--format", "intel-tdx-v4"]).unwrap();
-    assert!(selected.profile.provider(selected.format).is_err());
-    assert!(parse(&["--profile", "gcp", "--format", "intel-tdx-v6"]).is_err());
-    assert!(parse(&["--profile", "gcp", "--format"]).is_err());
-    assert!(parse(&["--profile", "gcp-uefi"]).is_err());
-    assert!(parse(&["--profile", "unknown"]).is_err());
-    for args in [
-        vec!["--unlock"],
-        vec!["lock", "--format"],
-        vec!["--profile", "gcp", "--unlock"],
-        vec!["--target"],
-        vec!["--target", "CA"],
-        vec!["--target", "node", "--target", "ca"],
-        vec!["--profile", "gcp", "--profile", "native"],
-        vec!["--format", "intel-tdx-v4", "--format", "intel-tdx-v5"],
-        vec!["lock", "--target", "ca"],
-        vec!["--internal-build", "job.json", "--target", "node"],
-    ] {
-        assert!(parse(&args).is_err());
-    }
+    let Command::Build { format, .. } = Command::try_parse_from([
+        "image",
+        "build",
+        "node",
+        "--provider",
+        "gcp",
+        "--format",
+        "intel-tdx-v5",
+    ])
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(format, Some(Format::IntelTdxV5));
 }
 
 #[test]
@@ -163,38 +145,59 @@ fn both_compositions_are_independent_of_provider_and_option_order() {
     for target in [Target::Node, Target::Ca] {
         for profile in [Profile::Native, Profile::Gcp] {
             for args in [
-                vec!["--profile", profile.as_str(), "--target", target.as_str()],
-                vec!["--target", target.as_str(), "--profile", profile.as_str()],
+                [
+                    "image",
+                    "build",
+                    "--provider",
+                    profile.as_str(),
+                    target.as_str(),
+                ],
+                [
+                    "image",
+                    "build",
+                    target.as_str(),
+                    "--provider",
+                    profile.as_str(),
+                ],
             ] {
-                let (_, selected) =
-                    arguments(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).unwrap();
-                assert_eq!(selected.target, target);
-                assert_eq!(selected.profile, profile);
-                let requirements = match selected.profile.provider(selected.format).unwrap() {
-                    Some(provider) => provider.requirements(&manifest, selected.target),
-                    None => crate::build::requirements(&manifest, selected.target),
+                let Command::Build {
+                    target: role,
+                    provider,
+                    format,
+                } = Command::try_parse_from(args).unwrap()
+                else {
+                    panic!()
                 };
-                assert!(requirements.is_ok());
+                assert_eq!(role, target);
+                assert_eq!(provider, profile);
+                assert_eq!(
+                    provider.provider(format).unwrap().is_some(),
+                    profile == Profile::Gcp
+                );
+                assert!(crate::nix::Inputs::new(&manifest).is_ok());
             }
         }
     }
-    let (_, selected) = arguments(&["--target".into(), "ca".into()]).unwrap();
-    assert_eq!(selected.profile, Profile::Native);
-    assert_eq!(selected.target, Target::Ca);
+    assert!(matches!(
+        Command::try_parse_from(["image", "build", "ca"]),
+        Ok(Command::Build {
+            provider: Profile::Native,
+            target: Target::Ca,
+            format: None
+        })
+    ));
 }
 
 #[test]
 fn runtime_recipe_does_not_override_concrete_backend_selection() {
-    let source = include_str!("../../image/src/components/nodekit.rs");
-    assert!(
-        source.contains("\\nattestation-modules=tdx,snp\\nattestation-selection=concrete-types\\n")
-    );
-    assert!(!source.contains("\"--no-default-features\""));
-    assert!(!source.contains("\"--features\""));
-    let launcher = include_str!("../../image/src/nix.rs");
-    assert!(launcher.contains("format: selection.format.map(|f| f.as_str().into())"));
+    let source = include_str!("../../image/nix/default.nix");
+    // The only optional dependency is file integrity, never a provider selector.
+    let recipe = include_str!("../../image/nix/components/engine/default.nix");
+    assert!(recipe.contains("cargoFeatures = pkgs.lib.optional verity \"fs-verity\""));
+    assert!(!source.contains("--features ${identity.provider}"));
+    assert!(!source.contains("--no-default-features"));
+    assert!(source.contains("cargo build --frozen"));
 }
-
 #[test]
 fn provider_contract_preserves_concrete_measurements_without_an_enum() {
     fn accept<P: Provider<Inputs = gcp::Inputs, Measurements = attestation::tdx::Measurements>>(

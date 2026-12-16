@@ -27,7 +27,8 @@ class FixedRolePolicyTests(unittest.TestCase):
             "--bounding-set",
             "--securebits",
             "--no-new-privs",
-            "nodekit) set -- /usr/bin/nodekit ;;",
+            'program=/usr/bin/$APPLICATION_ROLE',
+            '"$APPLICATION_ROLE") prepare_target_exec; set -- "$program" ;;',
             "/usr/sbin/ntpd -n -p",
         ]:
             self.assertIn(fragment, source)
@@ -38,7 +39,7 @@ class FixedRolePolicyTests(unittest.TestCase):
         self.assertIn("Nodekit serves TLS and key-bound evidence on 0.0.0.0:443", source)
         self.assertNotIn("/usr/bin/nodekit idle", source)
         self.assertNotIn("/usr/bin/nodekit serve", source)
-        self.assertIn("seccomp=not-applied-bringup", (ROOT / "image/src/components/init.rs").read_text())
+        self.assertIn("seccomp=not-applied-bringup", (ROOT / "image/src/init.rs").read_text())
 
     def test_exact_role_capabilities_are_passed_and_audited(self):
         source = node()
@@ -46,7 +47,8 @@ class FixedRolePolicyTests(unittest.TestCase):
             ("nodekit", "10001", "-all,+net_bind_service", "0000000000000400"),
             ("ntpd", "10002", "-all,+sys_time", "0000000002000000"),
         ]:
-            blocks = re.findall(r"\n    " + role + r"\)\n(.*?)\n        ;;", source, re.S)
+            label = '"$APPLICATION_ROLE"' if role == 'nodekit' else role
+            blocks = re.findall(r"\n    " + re.escape(label) + r"\)\n(.*?)\n        ;;", source, re.S)
             self.assertEqual(len(blocks), 1)
             self.assertIn(f"identity={uid}\n", blocks[0])
             self.assertIn(f"caps={caps}\n", blocks[0])
@@ -58,6 +60,10 @@ class FixedRolePolicyTests(unittest.TestCase):
             '--no-new-privs',
         ]:
             self.assertIn(fragment, source)
+        node_role = source.split('configure_target_role() {', 2)[-1].split('\n}', 1)[0]
+        self.assertIn('caps=-all,+net_bind_service,+sys_admin,+net_admin,+setuid,+setgid,+setpcap', node_role)
+        self.assertIn('cap_mask=$engine_cap_mask', node_role)
+        self.assertNotIn('/run/engine-image', node_role)
         self.assertNotIn("ip_unprivileged_port_start", source)
 
     def test_tsm_projection_is_node_only_and_attribute_limited(self):

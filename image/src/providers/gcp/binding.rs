@@ -17,7 +17,7 @@ use super::{
     event_log::Log,
     firmware,
 };
-use crate::components::Dependency;
+use crate::artifact::Artifact;
 
 /// Untrusted evidence supplied separately from independently approved inputs.
 /// `encode` creates the GCP auxiliary envelope; only `bind_wire_evidence`
@@ -151,7 +151,7 @@ impl Gcp {
     /// RTMR3 (unused in the selected profile). Native auxiliary stays strict.
     pub async fn bind_image(
         &self,
-        image: &Dependency,
+        image: &Artifact,
         inputs: &Inputs,
         verifier: &Verifier,
         evidence: &Evidence,
@@ -165,7 +165,7 @@ impl Gcp {
 
         image.expect("gcp-assembly")?;
         image.recheck()?;
-        let boot = boot::reconstruct(&image.file("disk.raw")?, &inputs.load_options)?;
+        let boot = boot::reconstruct(&image.root().join("disk.raw"), &inputs.load_options)?;
         bind_image_authenticated(inputs, quote, boot)
     }
 
@@ -197,7 +197,7 @@ impl Gcp {
     /// unsafe or unbound ACPI originals. Does not authorize deployment.
     pub async fn bind_evidence(
         &self,
-        image: &Dependency,
+        image: &Artifact,
         inputs: &Inputs,
         verifier: &Verifier,
         evidence: &BootEvidence,
@@ -224,7 +224,7 @@ impl Gcp {
     /// in `inputs`; wire originals must never be shadowed by local/cached ones.
     pub async fn bind_wire_evidence(
         &self,
-        image: &Dependency,
+        image: &Artifact,
         inputs: &Inputs,
         verifier: &Verifier,
         evidence: &Evidence,
@@ -241,7 +241,7 @@ impl Gcp {
 
     async fn bind(
         &self,
-        image: &Dependency,
+        image: &Artifact,
         inputs: &Inputs,
         verifier: &Verifier,
         evidence: &BootEvidence,
@@ -258,7 +258,7 @@ impl Gcp {
 
         image.expect("gcp-assembly")?;
         image.recheck()?;
-        let boot = boot::reconstruct(&image.file("disk.raw")?, &inputs.load_options)?;
+        let boot = boot::reconstruct(&image.root().join("disk.raw"), &inputs.load_options)?;
         bind_authenticated(inputs, quote, &evidence.log, boot, acpi)
     }
 }

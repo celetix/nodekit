@@ -1,18 +1,13 @@
-//! Explicit guest filesystem trees. Components supply regular files only;
-//! the assembly recipe alone declares links, devices and guest metadata.
+use crate::artifact::FileInfo;
+use anyhow::{Result, ensure};
+use std::collections::BTreeMap;
+#[cfg(test)]
 use std::{
-    collections::BTreeMap,
     fs::{self, File, FileTimes},
     os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     time::{Duration, UNIX_EPOCH},
 };
-
-use crate::{
-    components::{Artifact, Payload},
-    recipe::sha256,
-};
-use anyhow::{Result, ensure};
 
 pub const EPOCH: u64 = 1;
 
@@ -20,6 +15,7 @@ pub const EPOCH: u64 = 1;
 pub enum Content {
     Directory,
     File(Vec<u8>),
+    Artifact(std::path::PathBuf, FileInfo),
     Symlink(String),
     Character(u32, u32),
 }
@@ -61,28 +57,7 @@ impl Tree {
     pub fn text(&mut self, path: &str, text: &str) -> Result<()> {
         self.file(path, 0o644, text.as_bytes())
     }
-
-    pub fn payload(&mut self, payload: Payload<'_>) -> Result<()> {
-        let Payload {
-            root,
-            files,
-            prefix,
-        } = payload;
-        let mut count = 0;
-        for (path, expected) in files {
-            if let Some(destination) = path.strip_prefix(prefix) {
-                self.file(
-                    destination,
-                    expected.mode,
-                    &read_file(root, path, expected)?,
-                )?;
-                count += 1;
-            }
-        }
-        ensure!(count > 0, "empty component payload: {prefix}");
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub fn materialize(&self, root: &Path) -> Result<()> {
         fs::create_dir(root)?;
         fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
@@ -91,6 +66,21 @@ impl Tree {
             match &node.content {
                 Content::Directory => fs::create_dir(&destination)?,
                 Content::File(bytes) => fs::write(&destination, bytes)?,
+                Content::Artifact(path, expected) => {
+                    let input = crate::stream_io::regular(path)?;
+                    let m = input.metadata()?;
+                    ensure!(
+                        m.len() == expected.bytes
+                            && m.permissions().mode() & 0o7777 == expected.mode,
+                        "changed source artifact metadata"
+                    );
+                    crate::stream_io::checked_copy(
+                        input,
+                        File::create_new(&destination)?,
+                        expected.bytes,
+                        &expected.sha256,
+                    )?;
+                }
                 Content::Symlink(target) => {
                     symlink(target, &destination)?;
                     continue;
@@ -101,7 +91,10 @@ impl Tree {
             fs::set_permissions(&destination, fs::Permissions::from_mode(node.mode))?;
         }
         for (path, node) in &self.nodes {
-            if matches!(node.content, Content::Directory | Content::File(_)) {
+            if matches!(
+                node.content,
+                Content::Directory | Content::File(_) | Content::Artifact(..)
+            ) {
                 let time = UNIX_EPOCH + Duration::from_secs(EPOCH);
                 File::open(root.join(path))?
                     .set_times(FileTimes::new().set_accessed(time).set_modified(time))?;
@@ -109,22 +102,6 @@ impl Tree {
         }
         Ok(())
     }
-}
-
-pub fn read_file(root: &Path, relative: &str, expected: &Artifact) -> Result<Vec<u8>> {
-    safe_path(relative)?;
-    let path = root.join(relative);
-    let metadata = fs::symlink_metadata(&path)?;
-    ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o7777 == expected.mode,
-        "changed dependency type/mode"
-    );
-    let bytes = fs::read(path)?;
-    ensure!(
-        bytes.len() as u64 == expected.bytes && sha256(&bytes) == expected.sha256,
-        "changed dependency bytes"
-    );
-    Ok(bytes)
 }
 
 pub fn safe_path(path: &str) -> Result<()> {

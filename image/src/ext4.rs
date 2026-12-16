@@ -1,14 +1,14 @@
 //! Deterministic, journal-free RAM-root image. No mounts, loop devices, fakeroot
 //! or host device nodes. Verify every inode and directory, not just mkfs status.
 use crate::{
-    source::{run, tool},
+    environment::{run, tool},
     tree::{self, Content, EPOCH, Tree},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
-    fmt::Write,
-    fs::{self, File},
+    fs,
+    io::{Read, Seek},
     path::Path,
     process::Command,
 };
@@ -21,23 +21,30 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn for_target(target: crate::Target) -> Self {
-        match target {
-            crate::Target::Node => Self {
-                bytes: 64 * 1024 * 1024,
-                inodes: 1024,
-            },
-            // Pinned bootstrap closure: 179,205,024 file bytes / 5,594 entries.
-            // Leave room for both static executables, fixed source and ext4 metadata.
-            crate::Target::Ca => Self {
-                bytes: 256 * 1024 * 1024,
-                inodes: 16_384,
-            },
-        }
+    pub fn node(engine: u64, modules: u64) -> Result<Self> {
+        const GROUP: u64 = 128 << 20;
+        let bytes = engine
+            .checked_add(modules)
+            .context("Node payload size overflow")?;
+        ensure!(
+            engine > 0 && bytes <= (8u64 << 30) - GROUP,
+            "unsupported embedded engine size"
+        );
+        let groups = bytes.div_ceil(GROUP) + 1;
+        Ok(Self {
+            bytes: groups * GROUP,
+            inodes: u32::try_from(groups * if modules == 0 { 64 } else { 1024 })?,
+        })
     }
+
+    pub const CA: Self = Self {
+        bytes: 256 << 20,
+        inodes: 16_384,
+    };
 }
 const UUID: &str = "b8ada93b-b081-4bb6-918f-0c19513bca91";
 const FEATURES: &str = "none,extent,filetype,sparse_super,large_file,dir_index,64bit,metadata_csum,flex_bg,extra_isize";
+#[cfg(test)]
 pub const MKE2FS: &str = include_str!("../config/mke2fs.conf");
 
 fn fs_tool(name: &str) -> Command {
@@ -48,126 +55,12 @@ fn fs_tool(name: &str) -> Command {
     command
 }
 
-pub fn build(tree: &Tree, work: &Path, image: &Path, layout: Layout) -> Result<()> {
-    let staging = work.join("rootfs");
-    // Paths are embedded in a debugfs batch: accept no command delimiters.
-    ensure!(
-        staging
-            .to_str()
-            .context("non-UTF8 staging path")?
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"/._+-".contains(&c)),
-        "unsafe ext4 staging path"
-    );
-    tree.materialize(&staging)?;
-    let config = work.join("mke2fs.conf");
-    fs::write(&config, MKE2FS)?;
-    File::create_new(image)?.set_len(layout.bytes)?;
-    run(fs_tool("/usr/sbin/mke2fs")
-        .env("MKE2FS_CONFIG", &config)
-        .args([
-            "-q",
-            "-t",
-            "ext4",
-            "-T",
-            "nodekit",
-            "-b",
-            "4096",
-            "-I",
-            "256",
-            "-N",
-            &layout.inodes.to_string(),
-            "-m",
-            "0",
-            "-O",
-            FEATURES,
-            "-U",
-            UUID,
-            "-L",
-            "nodekit-root",
-            "-E",
-        ])
-        .arg(format!(
-            "root_owner=0:0,hash_seed={UUID},lazy_itable_init=0,lazy_journal_init=0,nodiscard"
-        ))
-        .arg(image)
-        .arg((layout.bytes / 4096).to_string()))?;
-    populate(tree, &staging, work, image)?;
-    verify(tree, image, layout)
-}
-
-fn populate(tree: &Tree, staging: &Path, work: &Path, image: &Path) -> Result<()> {
-    // Sorted population avoids host readdir order and host UID/GID dependence.
-    let mut script = String::new();
-    for (path, node) in &tree.nodes {
-        match &node.content {
-            Content::Directory if path == "lost+found" => {}
-            Content::Directory => writeln!(script, "mkdir /{path}")?,
-            Content::File(_) => writeln!(script, "write {}/{path} /{path}", staging.display())?,
-            Content::Symlink(target) => writeln!(script, "symlink /{path} {target}")?,
-            Content::Character(major, minor) => {
-                let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
-                writeln!(script, "cd /{parent}\nmknod {leaf} c {major} {minor}\ncd /")?;
-            }
-        }
-    }
-    let root = tree::Node {
-        mode: 0o755,
-        content: Content::Directory,
-    };
-    for (path, node) in
-        std::iter::once(("/", &root)).chain(tree.nodes.iter().map(|(p, n)| (p.as_str(), n)))
-    {
-        let path = if path == "/" {
-            "/".into()
-        } else {
-            format!("/{path}")
-        };
-        for (field, value) in [
-            ("uid", "0"),
-            ("gid", "0"),
-            ("atime", "1"),
-            ("mtime", "1"),
-            ("ctime", "1"),
-            ("crtime", "1"),
-            ("atime_extra", "0"),
-            ("mtime_extra", "0"),
-            ("ctime_extra", "0"),
-            ("crtime_extra", "0"),
-            ("generation", "0"),
-        ] {
-            writeln!(script, "set_inode_field {path} {field} {value}")?;
-        }
-        let kind = match node.content {
-            Content::Directory => 0o040_000,
-            Content::File(_) => 0o100_000,
-            Content::Symlink(_) => 0o120_000,
-            Content::Character(_, _) => 0o020_000,
-        };
-        writeln!(
-            script,
-            "set_inode_field {path} mode 0{:o}",
-            kind | node.mode
-        )?;
-    }
-    let commands = work.join("populate.debugfs");
-    fs::write(&commands, script)?;
-    debugfs(
-        fs_tool("/usr/sbin/debugfs")
-            .arg("-w")
-            .arg("-f")
-            .arg(commands)
-            .arg(image),
-    )?;
-    Ok(())
-}
-
 pub fn verify(tree: &Tree, image: &Path, layout: Layout) -> Result<()> {
     ensure!(
         fs::metadata(image)?.len() == layout.bytes,
         "wrong RAM-root image size"
     );
-    run(fs_tool("/usr/sbin/e2fsck").args(["-f", "-n"]).arg(image))?;
+    run(fs_tool("e2fsck").args(["-f", "-n"]).arg(image))?;
     let superblock = inspect(image, "show_super_stats -h")?;
     let blocks = (layout.bytes / 4096).to_string();
     let inodes = layout.inodes.to_string();
@@ -216,12 +109,7 @@ pub fn verify(tree: &Tree, image: &Path, layout: Layout) -> Result<()> {
 }
 
 fn inspect(image: &Path, request: &str) -> Result<String> {
-    debugfs(
-        fs_tool("/usr/sbin/debugfs")
-            .arg("-R")
-            .arg(request)
-            .arg(image),
-    )
+    debugfs(fs_tool("debugfs").arg("-R").arg(request).arg(image))
 }
 
 fn verify_inode(image: &Path, path: &str, node: &tree::Node) -> Result<u32> {
@@ -239,6 +127,29 @@ fn verify_inode(image: &Path, path: &str, node: &tree::Node) -> Result<u32> {
     };
     let kind = match &node.content {
         Content::Directory => "directory",
+        Content::Artifact(_, expected) => {
+            ensure!(
+                value("Size:")?.parse::<u64>()? == expected.bytes,
+                "wrong embedded artifact size"
+            );
+            let mut errors = tempfile::tempfile()?;
+            let mut cmd = fs_tool("debugfs");
+            cmd.arg("-R")
+                .arg(format!("cat {path}"))
+                .arg(image)
+                .stderr(errors.try_clone()?);
+            crate::stream_io::stdout(&mut cmd, |r| {
+                crate::stream_io::checked_copy(r, std::io::sink(), expected.bytes, &expected.sha256)
+            })?;
+            errors.rewind()?;
+            let mut msg = String::new();
+            errors.read_to_string(&mut msg)?;
+            ensure!(
+                msg.lines().all(|s| s.starts_with("debugfs ")),
+                "debugfs failed: {msg}"
+            );
+            "regular"
+        }
         Content::File(bytes) => {
             let file = tempfile::NamedTempFile::new()?;
             inspect(image, &format!("dump {path} {}", file.path().display()))?;
@@ -341,6 +252,131 @@ fn debugfs(command: &mut Command) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fmt::Write, fs::File};
+    pub fn build(tree: &Tree, work: &Path, image: &Path, layout: Layout) -> Result<()> {
+        let staging = work.join("rootfs");
+        // Paths are embedded in a debugfs batch: accept no command delimiters.
+        ensure!(
+            staging
+                .to_str()
+                .context("non-UTF8 staging path")?
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/._+-".contains(&c)),
+            "unsafe ext4 staging path"
+        );
+        tree.materialize(&staging)?;
+        let config = work.join("mke2fs.conf");
+        fs::write(&config, MKE2FS)?;
+        File::create_new(image)?.set_len(layout.bytes)?;
+        run(fs_tool("mke2fs")
+            .env("MKE2FS_CONFIG", &config)
+            .args([
+                "-q",
+                "-t",
+                "ext4",
+                "-T",
+                "nodekit",
+                "-b",
+                "4096",
+                "-I",
+                "256",
+                "-N",
+                &layout.inodes.to_string(),
+                "-m",
+                "0",
+                "-O",
+                FEATURES,
+                "-U",
+                UUID,
+                "-L",
+                "nodekit-root",
+                "-E",
+            ])
+            .arg(format!(
+                "root_owner=0:0,hash_seed={UUID},lazy_itable_init=0,lazy_journal_init=0,nodiscard"
+            ))
+            .arg(image)
+            .arg((layout.bytes / 4096).to_string()))?;
+        // Assembly verifies the completed filesystem before publishing its receipt.
+        populate(tree, &staging, work, image)
+    }
+
+    fn populate(tree: &Tree, staging: &Path, work: &Path, image: &Path) -> Result<()> {
+        // Sorted population avoids host readdir order and host UID/GID dependence.
+        let mut script = String::new();
+        for (path, node) in &tree.nodes {
+            match &node.content {
+                Content::Directory if path == "lost+found" => {}
+                Content::Directory => writeln!(script, "mkdir /{path}")?,
+                Content::File(_) | Content::Artifact(..) => {
+                    writeln!(script, "write {}/{path} /{path}", staging.display())?;
+                }
+                Content::Symlink(target) => writeln!(script, "symlink /{path} {target}")?,
+                Content::Character(major, minor) => {
+                    let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+                    writeln!(script, "cd /{parent}\nmknod {leaf} c {major} {minor}\ncd /")?;
+                }
+            }
+        }
+        let root = tree::Node {
+            mode: 0o755,
+            content: Content::Directory,
+        };
+        for (path, node) in
+            std::iter::once(("/", &root)).chain(tree.nodes.iter().map(|(p, n)| (p.as_str(), n)))
+        {
+            let path = if path == "/" {
+                "/".into()
+            } else {
+                format!("/{path}")
+            };
+            for (field, value) in [
+                ("uid", "0"),
+                ("gid", "0"),
+                ("atime", "1"),
+                ("mtime", "1"),
+                ("ctime", "1"),
+                ("crtime", "1"),
+                ("atime_extra", "0"),
+                ("mtime_extra", "0"),
+                ("ctime_extra", "0"),
+                ("crtime_extra", "0"),
+                ("generation", "0"),
+            ] {
+                writeln!(script, "set_inode_field {path} {field} {value}")?;
+            }
+            let kind = match node.content {
+                Content::Directory => 0o040_000,
+                Content::File(_) | Content::Artifact(..) => 0o100_000,
+                Content::Symlink(_) => 0o120_000,
+                Content::Character(_, _) => 0o020_000,
+            };
+            writeln!(
+                script,
+                "set_inode_field {path} mode 0{:o}",
+                kind | node.mode
+            )?;
+        }
+        let commands = work.join("populate.debugfs");
+        fs::write(&commands, script)?;
+        debugfs(
+            fs_tool("debugfs")
+                .arg("-w")
+                .arg("-f")
+                .arg(commands)
+                .arg(image),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn node_layout_requires_an_engine_even_with_modules() {
+        assert!(Layout::node(0, 0).is_err());
+        assert!(Layout::node(0, 4096).is_err());
+        assert!(Layout::node(u64::MAX, 1).is_err());
+        assert_eq!(Layout::node(1, 0).unwrap().bytes, 256 << 20);
+        assert_eq!(Layout::CA.inodes, 16_384);
+    }
 
     #[test]
     #[ignore = "pinned e2fsprogs required; no mount or privilege"]
@@ -367,27 +403,30 @@ mod tests {
             Content::Symlink("../long-link".into()),
         )
         .unwrap();
-        let layout = Layout::for_target(crate::Target::Node);
+        let layout = Layout {
+            bytes: 64 << 20,
+            inodes: 1024,
+        };
         let mut hashes = Vec::new();
         for name in ["first", "different-directory"] {
             let work = temp.path().join(name);
             fs::create_dir(&work).unwrap();
             let image = work.join("root.ext4");
             build(&tree, &work, &image, layout).unwrap();
-            hashes.push(crate::components::file_hash(&image).unwrap().sha256);
+            hashes.push(crate::artifact::file_hash(&image).unwrap().sha256);
             std::thread::sleep(std::time::Duration::from_millis(1100));
         }
         assert_eq!(hashes[0], hashes[1]);
         let image = temp.path().join("first/root.ext4");
         debugfs(
-            fs_tool("/usr/sbin/debugfs")
+            fs_tool("debugfs")
                 .args(["-w", "-R", "set_inode_field /init uid 10001"])
                 .arg(&image),
         )
         .unwrap();
         assert!(verify(&tree, &image, layout).is_err());
         debugfs(
-            fs_tool("/usr/sbin/debugfs")
+            fs_tool("debugfs")
                 .args(["-w", "-R", "set_inode_field /init uid 0"])
                 .arg(&image),
         )

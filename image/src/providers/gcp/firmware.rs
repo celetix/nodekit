@@ -37,8 +37,8 @@ pub fn acquire(cache: &std::path::Path) -> Result<std::path::PathBuf> {
         let url = format!(
             "https://storage.googleapis.com/gce_tcb_integrity/ovmf_x64_csm/{FIRMWARE_SHA384}.fd"
         );
-        crate::source::run(
-            crate::source::tool("curl")
+        crate::environment::run(
+            crate::environment::tool("curl")
                 .args([
                     "--disable",
                     "--fail",

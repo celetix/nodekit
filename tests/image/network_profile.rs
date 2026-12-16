@@ -45,26 +45,18 @@ fn optional_profile_defaults_static_and_rejects_unknown_values() {
 }
 
 #[test]
-fn dhcp_requires_source_pin_but_static_remains_backwards_compatible() {
+fn dhcp_and_static_share_the_locked_environment_without_source_overrides() {
     let mut value = without_profile();
-    value["components"].as_table_mut().unwrap().remove("dhcpcd");
-    assert!(parse(&value).is_ok());
+    let original = crate::nix::Inputs::new(&parse(&value).unwrap()).unwrap();
     value["assembly"]
         .as_table_mut()
         .unwrap()
-        .insert("network_profile".into(), toml::Value::String("dhcp".into()));
+        .insert("network_profile".into(), "dhcp".into());
+    let other = crate::nix::Inputs::new(&parse(&value).unwrap()).unwrap();
+    assert_eq!(original.digest, other.digest);
+    value["components"]
+        .as_table_mut()
+        .unwrap()
+        .insert("dhcpcd".into(), toml::toml! {version="10.3.1"}.into());
     assert!(parse(&value).is_err());
-}
-
-#[test]
-fn dhcpcd_recipe_requirements_are_only_selected_for_dhcp() {
-    let mut manifest = parse(&without_profile()).unwrap();
-    let static_recipe = crate::prepare(&manifest).unwrap();
-    manifest.assembly.network_profile = NetworkProfile::Dhcp;
-    let dhcp_recipe = crate::prepare(&manifest).unwrap();
-    assert_eq!(static_recipe.packages, dhcp_recipe.packages);
-    manifest.components.dhcpcd.as_mut().unwrap().version = "10.3.0".into();
-    assert!(crate::prepare(&manifest).is_err());
-    manifest.assembly.network_profile = NetworkProfile::Static;
-    assert!(crate::prepare(&manifest).is_ok());
 }

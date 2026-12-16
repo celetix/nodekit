@@ -1,30 +1,8 @@
+use super::*;
 use std::{
     os::unix::fs::{PermissionsExt, symlink},
-    sync::{
-        Barrier,
-        atomic::{AtomicUsize, Ordering},
-    },
+    path::PathBuf,
 };
-
-use super::*;
-
-#[test]
-fn internal_target_jobs_are_allowed_without_exposing_source_or_cache_outputs() {
-    let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source");
-    let jobs = source.join("target/image/jobs");
-    fs::create_dir_all(&jobs).unwrap();
-    fs::create_dir(source.join("src")).unwrap();
-    let cache = source.join("target/image/cache");
-    private_directory(&cache).unwrap();
-    paths(&source, &cache, &jobs.join("result.json")).unwrap();
-    assert!(paths(&source, &cache, &source.join("src/result.json")).is_err());
-    assert!(paths(&source, &cache, &cache.join("result.json")).is_err());
-    fs::write(jobs.join("result.json"), b"old").unwrap();
-    assert!(paths(&source, &cache, &jobs.join("result.json")).is_err());
-    std::os::unix::fs::symlink(source.join("src"), jobs.join("escape")).unwrap();
-    assert!(paths(&source, &cache, &jobs.join("escape/result.json")).is_err());
-}
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -54,8 +32,92 @@ fn cache_directory() -> tempfile::TempDir {
         .unwrap()
 }
 
-fn fixture(pending: &Path) -> Result<Dependency> {
-    crate::components::tests::cache_fixture(&pending.join("workspace/target/image"), "gcp-assembly")
+#[test]
+fn same_key_graphs_survive_concurrent_pruning_and_abandoned_staging_is_reclaimed() -> Result<()> {
+    let state = cache_directory();
+    let cache = state.path().join("cache");
+    private_directory(&cache)?;
+    let key = "a".repeat(64);
+    let first = Graph::create(&cache, &key, None)?;
+    let second = std::thread::scope(|scope| {
+        scope
+            .spawn(|| Graph::create(&cache, &key, None))
+            .join()
+            .unwrap()
+    })?;
+    assert!(first.dir.path().exists());
+    assert_ne!(first.dir.path(), second.dir.path());
+    let Graph {
+        dir, _lease: lease, ..
+    } = second;
+    let abandoned = dir.keep();
+    drop(lease);
+    // A managed retry protects its own staging, not an abandoned graph of the same key.
+    let job = state.path().join("jobs/cli-ca-retry");
+    fs::create_dir_all(&job)?;
+    File::create_new(job.join(".cache-key"))?;
+    let worker = File::open(&job)?;
+    worker.lock_shared()?;
+    let retry = Graph::create(&cache, &key, Some(&worker))?;
+    assert!(!abandoned.exists());
+    assert!(first.dir.path().exists() && retry.dir.path().exists());
+    let Graph {
+        dir, _lease: lease, ..
+    } = retry;
+    let draining = dir.keep();
+    drop(lease);
+    drop(Graph::create(&cache, &key, None)?);
+    assert!(draining.exists());
+    drop(worker);
+    drop(Graph::create(&cache, &key, None)?);
+    assert!(!draining.exists());
+    Ok(())
+}
+
+#[test]
+fn roots_preserve_all_live_keys_and_only_prune_owned_inactive_links() -> Result<()> {
+    let state = cache_directory();
+    let cache = state.path().join("cache");
+    let jobs = state.path().join("jobs");
+    let job = jobs.join("cli-ca-fixture");
+    for dir in [&cache, &jobs, &job] {
+        private_directory(dir)?;
+    }
+    let lease = File::open(&job)?;
+    lease.lock_shared()?;
+    File::create_new(job.join(".cache-key"))?;
+    let held = "0".repeat(64);
+    drop(Graph::create(&cache, &held, Some(&lease))?);
+    let live = "1".repeat(64);
+    let _active = Graph::create(&cache, &live, None)?;
+    let roots = cache.join("roots");
+    let keys: Vec<_> = (0..10).map(|i| i.to_string().repeat(64)).collect();
+    for key in &keys {
+        for (prefix, kind) in [
+            ("", "gcp"),
+            ("native-", "native"),
+            ("archive-", "gcp-archive"),
+        ] {
+            symlink(
+                format!("/nix/store/{}-nodekit-{kind}-node-{key}", "a".repeat(32)),
+                roots.join(format!("{prefix}{key}")),
+            )?;
+        }
+    }
+    let foreign = roots.join("f".repeat(64));
+    symlink("/not-a-nodekit-output", &foreign)?;
+    let _sweep = Graph::create(&cache, &"e".repeat(64), None)?;
+    assert!(roots.join(&held).is_symlink() && roots.join(&live).is_symlink());
+    assert!(foreign.is_symlink());
+    assert_eq!(fs::read_dir(&roots)?.count(), 6 * 3 + 1);
+    drop(lease);
+    let _sweep = Graph::create(&cache, &"d".repeat(64), None)?;
+    assert_eq!(fs::read_dir(&roots)?.count(), 5 * 3 + 1);
+    assert!(roots.join(&live).is_symlink());
+    prune_roots(&roots, &BTreeSet::from([live.clone()]), 0)?;
+    assert_eq!(fs::read_dir(&roots)?.count(), 3 + 1);
+    assert!(roots.join(live).is_symlink() && foreign.is_symlink());
+    Ok(())
 }
 
 #[test]
@@ -76,10 +138,7 @@ fn exact_manifest_bytes_and_revision_separate_builds() {
         other.identity.environment_sha256
     );
     let dir = tempfile::tempdir().unwrap();
-    other
-        .source
-        .stage(dir.path(), &other.recipe.sources)
-        .unwrap();
+    other.source.stage(dir.path(), &other.sources).unwrap();
     assert_eq!(
         fs::read(dir.path().join("manifest.toml")).unwrap(),
         changed.manifest.as_bytes()
@@ -147,23 +206,7 @@ fn all_declared_inputs_invalidate_key_and_default_format_is_normalized() {
 }
 
 #[test]
-fn preparation_target_defaults_only_at_the_request_boundary() {
-    let mut value = serde_json::to_value(request()).unwrap();
-    value.as_object_mut().unwrap().remove("target");
-    assert_eq!(
-        serde_json::from_value::<Request>(value.clone())
-            .unwrap()
-            .target,
-        Target::Node
-    );
-    for invalid in [
-        serde_json::Value::Null,
-        serde_json::json!("CA"),
-        serde_json::json!("gcp"),
-    ] {
-        value["target"] = invalid;
-        assert!(serde_json::from_value::<Request>(value.clone()).is_err());
-    }
+fn cache_identity_requires_a_target() {
     let mut value = serde_json::to_value(capture().identity).unwrap();
     value.as_object_mut().unwrap().remove("target");
     assert!(serde_json::from_value::<Identity>(value).is_err());
@@ -187,7 +230,7 @@ fn changed_local_runtime_changes_key_but_changed_launcher_requires_recompile() {
     let staged = tempfile::tempdir().unwrap();
     original
         .source
-        .stage(staged.path(), &original.recipe.sources)
+        .stage(staged.path(), &original.sources)
         .unwrap();
     let source = staged.path().join("src/main.rs");
     let mut bytes = fs::read(&source).unwrap();
@@ -199,7 +242,7 @@ fn changed_local_runtime_changes_key_but_changed_launcher_requires_recompile() {
         other.identity.key().unwrap()
     );
     fs::write(
-        staged.path().join("image/src/build.rs"),
+        staged.path().join("image/src/main.rs"),
         b"different launcher",
     )
     .unwrap();
@@ -207,15 +250,7 @@ fn changed_local_runtime_changes_key_but_changed_launcher_requires_recompile() {
 }
 
 #[test]
-fn strict_bounded_request_has_no_quote_nonce_or_peer_path_fields() {
-    let mut input = serde_json::json!({
-        "revision": "a".repeat(40), "provider": "gcp", "manifest": request().manifest,
-    });
-    for field in ["quote", "nonce", "report", "spki", "source", "command"] {
-        input[field] = serde_json::json!("untrusted");
-        assert!(serde_json::from_value::<Request>(input.clone()).is_err());
-        input.as_object_mut().unwrap().remove(field);
-    }
+fn reject_invalid_revision_oversized_manifest_and_unsupported_format() {
     for revision in [
         "",
         "HEAD",
@@ -250,145 +285,19 @@ fn lock_changes_are_not_implicitly_approved_or_updated() {
 }
 
 #[test]
-fn cache_hit_reopens_receipt_and_manifest_variant_builds_separately() {
+fn cache_and_root_symlinks_and_shared_directories_are_rejected() {
     let dir = cache_directory();
-    let identity = capture().identity;
-    let first = cached(dir.path(), &identity, fixture).unwrap();
-    let second = cached(dir.path(), &identity, |_| {
-        panic!("cache hit must not build")
-    })
-    .unwrap();
-    assert_eq!(first.root(), second.root());
-    let mut other = identity;
-    other.manifest_sha256 = "b".repeat(64);
-    let third = cached(dir.path(), &other, fixture).unwrap();
-    assert_ne!(first.root(), third.root());
-    first.recheck().unwrap();
-    third.recheck().unwrap();
-}
-
-#[test]
-fn concurrent_same_key_preparations_build_once() {
-    let dir = cache_directory();
-    let identity = capture().identity;
-    let barrier = Barrier::new(2);
-    let calls = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let work = || {
-            barrier.wait();
-            cached(dir.path(), &identity, |pending| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                fixture(pending)
-            })
-            .unwrap()
-            .root()
-            .to_owned()
-        };
-        let first = scope.spawn(work);
-        let second = scope.spawn(work);
-        assert_eq!(first.join().unwrap(), second.join().unwrap());
-    });
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn failed_or_abandoned_build_is_not_a_hit_and_retry_can_publish() {
-    let dir = cache_directory();
-    let identity = capture().identity;
-    assert!(
-        cached(dir.path(), &identity, |pending| {
-            fs::write(pending.join("partial"), "unfinished")?;
-            bail!("interrupted")
-        })
-        .is_err()
-    );
-    assert!(!dir.path().join(identity.key().unwrap()).exists());
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1); // locks only
-    fs::create_dir(dir.path().join(".pending-abandoned")).unwrap();
-    let image = cached(dir.path(), &identity, fixture).unwrap();
-    image.recheck().unwrap();
-}
-
-#[test]
-fn corrupted_payload_is_an_error_not_a_hit_or_silent_rebuild() {
-    let dir = cache_directory();
-    let identity = capture().identity;
-    let image = cached(dir.path(), &identity, fixture).unwrap();
-    fs::write(image.root().join("result"), "tampered").unwrap();
-    assert!(
-        cached(dir.path(), &identity, |_| panic!(
-            "must not silently rebuild corrupt cache"
-        ))
-        .is_err()
-    );
-}
-
-#[test]
-fn incomplete_wrong_input_and_traversing_receipts_are_rejected() {
-    for mutation in 0..4 {
-        let dir = cache_directory();
-        let identity = capture().identity;
-        cached(dir.path(), &identity, fixture).unwrap();
-        let receipt = dir
-            .path()
-            .join(identity.key().unwrap())
-            .join("complete.json");
-        let mut complete: Complete = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
-        match mutation {
-            0 => complete.inputs.revision = "b".repeat(40),
-            1 => complete.artifact_key = "../../elsewhere".into(),
-            2 => complete.payload_sha256 = "b".repeat(64),
-            _ => {
-                fs::remove_file(&receipt).unwrap();
-            }
-        }
-        if mutation != 3 {
-            fs::write(&receipt, serde_json::to_vec(&complete).unwrap()).unwrap();
-        }
-        assert!(
-            cached(dir.path(), &identity, |_| panic!(
-                "invalid cache must fail closed"
-            ))
-            .is_err()
-        );
-    }
-}
-
-#[test]
-fn cache_and_receipt_symlinks_and_shared_directory_are_rejected() {
-    let dir = cache_directory();
-    let identity = capture().identity;
-    let link = dir.path().join("link");
+    private_directory(dir.path()).unwrap();
+    let link = dir.path().join("roots");
     symlink(dir.path(), &link).unwrap();
-    assert!(cached(&link, &identity, fixture).is_err());
+    assert!(private_directory(&link).is_err());
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(cached(dir.path(), &identity, fixture).is_err());
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let entry = dir.path().join(identity.key().unwrap());
-    symlink(dir.path(), &entry).unwrap();
-    assert!(cached(dir.path(), &identity, fixture).is_err());
-    fs::remove_file(&entry).unwrap();
-    cached(dir.path(), &identity, fixture).unwrap();
-    let receipt = entry.join("complete.json");
-    fs::rename(&receipt, entry.join("saved.json")).unwrap();
-    symlink("saved.json", &receipt).unwrap();
-    assert!(cached(dir.path(), &identity, fixture).is_err());
+    assert!(private_directory(dir.path()).is_err());
 }
-
 #[test]
-fn artifact_outside_pending_workspace_cannot_be_published() {
-    let dir = cache_directory();
-    let outside = tempfile::tempdir().unwrap();
-    let identity = capture().identity;
-    assert!(cached(dir.path(), &identity, |_| fixture(outside.path())).is_err());
-    assert!(!dir.path().join(identity.key().unwrap()).exists());
-}
-
-#[test]
-fn bounded_regular_inputs_and_atomic_no_clobber_results() {
+fn bounded_regular_inputs_reject_directories_and_symlinks() {
     let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("request.json");
+    let input = dir.path().join("manifest.toml");
     fs::write(&input, b"12345").unwrap();
     assert!(read_bounded(&input, 4).is_err());
     assert_eq!(read_bounded(&input, 5).unwrap(), b"12345");
@@ -396,9 +305,4 @@ fn bounded_regular_inputs_and_atomic_no_clobber_results() {
     symlink(&input, &link).unwrap();
     assert!(read_bounded(&link, 5).is_err());
     assert!(read_bounded(dir.path(), 5).is_err());
-    assert!(publish_json(&input, &"replacement").is_err());
-    assert_eq!(fs::read(&input).unwrap(), b"12345");
-    let output = dir.path().join("result.json");
-    publish_json(&output, &"complete").unwrap();
-    assert_eq!(fs::read(&output).unwrap(), b"\"complete\"");
 }

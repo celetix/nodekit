@@ -9,11 +9,13 @@
 
 use std::{fs::File, os::unix::fs::FileExt, path::Path};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use attestation::Rtmr;
-use sha2::{Digest, Sha384};
+use sha2::{Digest, Sha256, Sha384};
 
-use super::{DISK_BYTES, EFI_PATH, ESP_SECTORS, ESP_START, INITRD_PATH, SECTOR, extract_payload};
+#[cfg(test)]
+use super::{DISK_BYTES, ESP_SECTORS, INITRD_PATH};
+use super::{EFI_PATH, ESP_START, SECTOR, esp, extract_payload};
 
 const HEADER: usize = 92;
 const ENTRY: usize = 128;
@@ -33,23 +35,54 @@ const ACTIONS: [&[u8]; 3] = [
 /// before initrd, even when the kernel uses `CONFIG_CMDLINE_OVERRIDE`.
 pub fn reconstruct(disk: &Path, load_options: &[u8]) -> Result<[[u8; 48]; 2]> {
     let disk_file = File::open(disk)?;
+    let geometry = esp::Geometry::for_disk(disk_file.metadata()?.len())?;
+    let gpt = validated_gpt(&disk_file)?;
+    let kernel = extract_payload(disk, EFI_PATH)?;
+    let kernel_digest = crate::efi::measurement(&kernel)?;
+    let mut hash = Sha384::new();
+    let n = esp::read_parts(disk, |b| hash.update(b))?;
     ensure!(
-        disk_file.metadata()?.len() == DISK_BYTES,
-        "unsupported measurement disk size"
+        esp::Geometry::for_payload(kernel.len() as u64, n)? == geometry,
+        "noncanonical boot disk capacity"
     );
+    register_digests(&gpt, &kernel_digest, &hash.finalize().into(), load_options)
+}
+
+/// Derive the exact no-TCG2 EFI events from the verified boot output. There
+/// is one logical initrd event even if deployment needs two FAT32 files.
+pub(super) fn from_native(
+    native: &crate::artifact::Artifact,
+    options: &[u8],
+) -> Result<[[u8; 48]; 2]> {
+    native.expect("assembly")?;
+    let kernel = native.recorded("bzImage")?;
+    let initrd = native.recorded("initrd.gz")?;
+    let geometry = esp::Geometry::for_payload(kernel.bytes, initrd.bytes)?;
+    let event = canonical_gpt(geometry, &kernel.sha256, &initrd.sha256)?;
+    let pe = crate::efi::measurement(&native.read("bzImage")?)?;
+    register_digests(
+        &event,
+        &pe,
+        initrd
+            .initrd_sha384
+            .as_ref()
+            .context("missing initrd digest")?,
+        options,
+    )
+}
+
+pub(super) fn validated_gpt(disk_file: &File) -> Result<Vec<u8>> {
+    let geometry = esp::Geometry::for_disk(disk_file.metadata()?.len())?;
     let mut header = [0; 512];
     let mut entries = [0; ENTRY * ENTRIES];
     disk_file.read_exact_at(&mut header, SECTOR)?;
     disk_file.read_exact_at(&mut entries, 2 * SECTOR)?;
-    let gpt = gpt_event(&header, &entries)?;
-    check_backup(&disk_file, &header, &entries)?;
-
-    let kernel = extract_payload(disk, EFI_PATH)?;
-    let initrd = extract_payload(disk, INITRD_PATH)?;
-    let kernel_digest = crate::efi::measurement(&kernel)?;
-    registers(&gpt, &kernel_digest, &initrd, load_options)
+    let gpt = gpt_event_for(&header, &entries, geometry)?;
+    check_backup(disk_file, &header, &entries)?;
+    Ok(gpt)
 }
 
+#[cfg(test)]
 fn registers(
     gpt: &[u8],
     kernel_digest: &[u8; 48],
@@ -61,6 +94,20 @@ fn registers(
         initrd.len() as u64 <= ESP_SECTORS * SECTOR,
         "initrd exceeds ESP bound"
     );
+    register_digests(
+        gpt,
+        kernel_digest,
+        &Sha384::digest(initrd).into(),
+        load_options,
+    )
+}
+
+pub(super) fn register_digests(
+    gpt: &[u8],
+    kernel_digest: &[u8; 48],
+    initrd_digest: &[u8; 48],
+    load_options: &[u8],
+) -> Result<[[u8; 48]; 2]> {
     // A work limit for this profile, not a claim about all firmware load options.
     ensure!(
         load_options.len() <= 64 * 1024,
@@ -86,14 +133,14 @@ fn registers(
     if !load_options.is_empty() {
         rtmr2.extend(&Sha384::digest(load_options).into());
     }
-    rtmr2.extend(&Sha384::digest(initrd).into());
+    rtmr2.extend(initrd_digest);
     Ok([rtmr1.finish(), rtmr2.finish()])
 }
 
 /// `EFI_GPT_DATA` = original 92-byte header, UINT64 count, populated entries in
 /// slot order. Neither the entire disk nor the padded partition array is hashed.
-/// Accept only the layout our current `GcpAssembly` emits, not arbitrary GPTs.
-fn gpt_event(header: &[u8], entries: &[u8]) -> Result<Vec<u8>> {
+/// Accept only the layout of the GCP derivation, not arbitrary GPTs.
+fn gpt_event_for(header: &[u8], entries: &[u8], geometry: esp::Geometry) -> Result<Vec<u8>> {
     ensure!(
         header.len() == 512 && entries.len() == ENTRY * ENTRIES,
         "truncated GPT measurement input"
@@ -110,9 +157,9 @@ fn gpt_event(header: &[u8], entries: &[u8]) -> Result<Vec<u8>> {
     );
     ensure!(
         u64_at(header, 24) == 1
-            && u64_at(header, 32) == DISK_BYTES / SECTOR - 1
+            && u64_at(header, 32) == geometry.bytes / SECTOR - 1
             && u64_at(header, 40) == ESP_START
-            && u64_at(header, 48) == DISK_BYTES / SECTOR - 34,
+            && u64_at(header, 48) == geometry.bytes / SECTOR - 34,
         "unsupported GPT disk geometry"
     );
     ensure!(
@@ -133,7 +180,7 @@ fn gpt_event(header: &[u8], entries: &[u8]) -> Result<Vec<u8>> {
         partition[..16] == ESP_TYPE
             && partition[16..32] != [0; 16]
             && u64_at(partition, 32) == ESP_START
-            && u64_at(partition, 40) == ESP_START + ESP_SECTORS - 1
+            && u64_at(partition, 40) == ESP_START + geometry.sectors - 1
             && u64_at(partition, 48) == 0,
         "unsupported GPT ESP layout"
     );
@@ -151,8 +198,49 @@ fn gpt_event(header: &[u8], entries: &[u8]) -> Result<Vec<u8>> {
     Ok(event)
 }
 
+/// Reproduce the single-ESP sfdisk layout in memory. The header CRC covers
+/// 92 bytes; the array CRC covers all 128 entries, including the empty ones.
+pub(super) fn canonical_gpt(
+    geometry: esp::Geometry,
+    kernel: &str,
+    initrd: &str,
+) -> Result<Vec<u8>> {
+    let guid = |label: &str| {
+        let mut hash = Sha256::digest(format!("{label}:{kernel}:{initrd}"));
+        hash[6] = 0x80 | (hash[6] & 0x0f);
+        hash[8] = 0x80 | (hash[8] & 0x0f);
+        hash[0..4].reverse();
+        hash[4..6].reverse();
+        hash[6..8].reverse();
+        hash
+    };
+    let mut entries = [0; ENTRY * ENTRIES];
+    entries[..16].copy_from_slice(&ESP_TYPE);
+    entries[16..32].copy_from_slice(&guid("esp")[..16]);
+    entries[32..40].copy_from_slice(&ESP_START.to_le_bytes());
+    entries[40..48].copy_from_slice(&(ESP_START + geometry.sectors - 1).to_le_bytes());
+    entries[56..62].copy_from_slice(b"E\0F\0I\0");
+
+    let mut header = [0; 512];
+    header[..8].copy_from_slice(b"EFI PART");
+    header[8..12].copy_from_slice(&0x0001_0000_u32.to_le_bytes());
+    header[12..16].copy_from_slice(&u32::try_from(HEADER)?.to_le_bytes());
+    header[24..32].copy_from_slice(&1_u64.to_le_bytes());
+    header[32..40].copy_from_slice(&(geometry.bytes / SECTOR - 1).to_le_bytes());
+    header[40..48].copy_from_slice(&ESP_START.to_le_bytes());
+    header[48..56].copy_from_slice(&(geometry.bytes / SECTOR - 34).to_le_bytes());
+    header[56..72].copy_from_slice(&guid("disk")[..16]);
+    header[72..80].copy_from_slice(&2_u64.to_le_bytes());
+    header[80..84].copy_from_slice(&u32::try_from(ENTRIES)?.to_le_bytes());
+    header[84..88].copy_from_slice(&u32::try_from(ENTRY)?.to_le_bytes());
+    header[88..92].copy_from_slice(&crc32(&entries).to_le_bytes());
+    let checksum = crc32(&header[..HEADER]);
+    header[16..20].copy_from_slice(&checksum.to_le_bytes());
+    gpt_event_for(&header, &entries, geometry)
+}
+
 fn check_backup(disk: &File, primary: &[u8], entries: &[u8]) -> Result<()> {
-    let last = DISK_BYTES / SECTOR - 1;
+    let last = esp::Geometry::for_disk(disk.metadata()?.len())?.bytes / SECTOR - 1;
     let mut header = [0; 512];
     let mut backup_entries = [0; ENTRY * ENTRIES];
     disk.read_exact_at(&mut header, last * SECTOR)?;

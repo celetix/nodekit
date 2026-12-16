@@ -1,76 +1,19 @@
 use super::*;
 
 #[test]
-#[ignore = "disposable native builder with explicitly resolved pinned environment"]
-fn pinned_runtime_packages_only_closed_verified_store_objects() {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("NODEKIT_TEST_RUNTIME_WORKSPACE").expect("fixture workspace"),
-    );
-    let output = std::path::PathBuf::from(
-        std::env::var_os("NODEKIT_TEST_RUNTIME_OUTPUT").expect("fresh fixture output"),
-    );
-    let manifest = crate::Manifest::parse(&fs::read(root.join("manifest.toml")).unwrap()).unwrap();
-    let lock = manifest.build.lock.unwrap();
-    let state = root.join("target/image");
-    let closure = fs::read(state.join("environment/closure.json")).unwrap();
-    let (digest, paths) = nix::closure_digest(&closure).unwrap();
-    assert_eq!(digest, lock.closure_sha256);
-    let tools =
-        serde_json::from_slice(&fs::read(state.join("environment/toolchain")).unwrap()).unwrap();
-    environment::install(tools, paths, &state, false).unwrap();
-    let runtime = Runtime::capture(&state, &digest).unwrap();
-    fs::create_dir(&output).unwrap();
-    runtime.stage(&output).unwrap();
-    runtime.verify(&output).unwrap();
-    let total_bytes: u64 = runtime
-        .index
-        .entries
-        .values()
-        .map(|entry| match entry {
-            Entry::File { bytes, .. } => *bytes,
-            _ => 0,
-        })
-        .sum();
-    fs::write(
-        output.join("fixture-measurement.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "scope": "runtime-producer-fixture-not-an-image",
-            "store_paths": runtime.index.view.stores.len(), "entries": runtime.index.entries.len(),
-            "file_bytes": total_bytes, "source_sha256": runtime.source_sha256,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    // No live source store is modified by the corruption regression.
-    let blob = fs::read_dir(output.join("blobs"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let original = fs::read(&blob).unwrap();
-    fs::write(&blob, b"corrupted fixture").unwrap();
-    assert!(runtime.verify(&output).is_err());
-    fs::write(blob, original).unwrap();
-    let tree = runtime
-        .index
-        .tree(|hash| Ok(fs::read(output.join("blobs").join(hash))?))
-        .unwrap();
-    tree.materialize(&output.join("fixture-root")).unwrap();
-    for profile in [
-        crate::manifest::NetworkProfile::Static,
-        crate::manifest::NetworkProfile::Dhcp,
+fn closure_info_registration_requires_prefixed_canonical_nix32() {
+    let zero = format!("sha256:{}", "0".repeat(52));
+    assert!(registration_hash(&zero));
+    assert!(registration_hash(&format!("sha256:1{}", "z".repeat(51))));
+    for bad in [
+        "0".repeat(64),
+        "0".repeat(52),
+        format!("sha256:{}", "0".repeat(51)),
+        format!("sha256:2{}", "0".repeat(51)),
+        format!("sha256:0{}", "e".repeat(51)),
+        format!("sha256-{}=", "A".repeat(43)),
     ] {
-        fs::write(
-            output.join(format!("fixture-init-ca-{}.sh", profile.as_str())),
-            super::super::init::Init::render_target(
-                profile,
-                crate::Target::Ca,
-                Some(&runtime.index.view),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        assert!(!registration_hash(&bad), "{bad}");
     }
 }
 

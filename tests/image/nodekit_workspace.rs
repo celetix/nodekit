@@ -1,43 +1,5 @@
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
-
-use super::{Component, Nodekit, Program, TEST_REVISION};
-
-#[test]
-fn executable_producers_have_distinct_names_inputs_and_payloads() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let manifest = crate::Manifest::parse(&fs::read(root.join("manifest.toml")).unwrap()).unwrap();
-    let sources = crate::recipe::Sources::new(
-        &crate::build::requirements(&manifest, crate::Target::Node).unwrap(),
-    )
-    .unwrap();
-    let runtime = Nodekit::load(root, "gcp", TEST_REVISION).unwrap();
-    let mut keys = std::collections::BTreeSet::new();
-    for program in [Program::Node, Program::Ca, Program::Image] {
-        let selected = runtime.clone().select(program, &sources);
-        assert_eq!(selected.name(), program.name());
-        assert!(keys.insert(selected.input_hash()));
-        assert_eq!(selected.source_hash(), runtime.source_hash());
-        let record: toml::Value = toml::from_str(&selected.source_record().unwrap()).unwrap();
-        assert_eq!(record["program"].as_str(), Some(program.name()));
-        assert_eq!(
-            record.get("builder_sha256").is_some(),
-            program != Program::Node
-        );
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join("usr/bin")).unwrap();
-        let binary = temp.path().join("usr/bin").join(program.name());
-        fs::write(&binary, b"payload-layout-only").unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-        super::check_program_layout(temp.path(), program).unwrap();
-        let wrong = if program == Program::Node {
-            Program::Ca
-        } else {
-            Program::Node
-        };
-        assert!(super::check_program_layout(temp.path(), wrong).is_err());
-    }
-}
-
+use super::{Nodekit, TEST_REVISION};
+use std::{fs, path::Path};
 #[test]
 fn root_package_snapshot_captures_library_and_binary_sources_not_tests_or_builder() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -60,28 +22,63 @@ fn root_package_snapshot_captures_library_and_binary_sources_not_tests_or_builde
             "src/binding.rs",
             "src/binding/placement.rs",
             "src/certificate.rs",
+            "src/endpoint.rs",
+            "src/engine/backend/mod.rs",
+            "src/engine/backend/vllm.rs",
+            "src/engine/mod.rs",
+            "src/engine/model.rs",
+            "src/engine/mount.rs",
+            "src/engine/process.rs",
             "src/https.rs",
             "src/https/certificates.rs",
             "src/https/routing.rs",
             "src/lib.rs",
             "src/main.rs",
+            "src/model.rs",
+            "src/model/hub.rs",
+            "src/model/store.rs",
+            "src/model/store/download.rs",
+            "src/model/store/evict.rs",
+            "src/model/store/verity.rs",
             "src/providers/gcp.rs",
             "src/providers/gcp/expected.rs",
             "src/providers/mod.rs",
             "src/roots/intel-sgx.der",
             "src/session.rs",
+            "src/session/input.rs",
+            "src/session/output.rs",
+            "src/session/output/model.rs",
+            "src/session/output/stream.rs",
+            "src/state.rs",
+            "src/state/runtime.rs",
             "src/task.rs",
             "src/task/stream.rs",
+            "src/task/stream/protection.rs",
             "src/verification.rs",
             "src/wire.rs",
             "src/worker.rs",
         ]
     );
+    check_runtime_manifest(&nodekit);
+}
+
+fn check_runtime_manifest(nodekit: &Nodekit) {
     let manifest: toml::Value =
         toml::from_str(std::str::from_utf8(&nodekit.files["Cargo.toml"]).unwrap()).unwrap();
     assert_eq!(manifest["package"]["name"].as_str(), Some("nodekit"));
     assert_eq!(manifest["package"]["default-run"].as_str(), Some("nodekit"));
-    assert!(manifest.get("features").is_none());
+    let features = manifest["features"].as_table().unwrap();
+    assert_eq!(features.len(), 1);
+    assert_eq!(
+        features["fs-verity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["dep:composefs-ioctls"]
+    );
+    assert_eq!(manifest["target"]["cfg(target_os = \"linux\")"]["dependencies"]["composefs-ioctls"]["optional"].as_bool(), Some(true));
     assert!(
         manifest["dependencies"]["attestation"]
             .get("features")
@@ -114,7 +111,7 @@ fn root_package_snapshot_captures_library_and_binary_sources_not_tests_or_builde
     for dependency in ["hyper", "http-body-util", "rustls", "rcgen"] {
         assert!(attestation["dependencies"].get(dependency).is_none());
     }
-    assert!(super::CONFIG.contains("openssl=environment-static\n"));
+    assert!(include_str!("../../image/nix/default.nix").contains("OPENSSL_STATIC=1"));
     assert_eq!(
         manifest["package"]["version"].as_str(),
         Some(nodekit.version.as_str())

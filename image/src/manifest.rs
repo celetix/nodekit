@@ -14,8 +14,6 @@ pub struct Manifest {
 #[serde(deny_unknown_fields)]
 pub struct BuildPins {
     pub nixpkgs: NixpkgsPin,
-    #[serde(default)]
-    pub overlays: Vec<OverlayPin>,
     pub packages: Vec<PackagePin>,
     pub lock: Option<BuildLock>,
 }
@@ -61,7 +59,7 @@ impl PackagePin {
 }
 
 /// Attribute paths only, never Nix expressions. Quoted segments allow upstream
-/// names such as rust-bin.stable."1.99.0".minimal without a toolchain special case.
+/// names such as tools."1.2.3".minimal without a package-specific parser.
 pub fn attribute_parts(value: &str) -> Result<Vec<String>> {
     ensure!(
         !value.is_empty() && value.len() <= 256,
@@ -103,17 +101,6 @@ pub struct NixpkgsPin {
     pub nar_hash: String,
 }
 
-/// Generic pinned overlay sources, imported in manifest order. No provider or
-/// package name is interpreted by the builder; these are approved build code.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OverlayPin {
-    pub owner: String,
-    pub repo: String,
-    pub rev: String,
-    pub nar_hash: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BuildLock {
@@ -121,20 +108,24 @@ pub struct BuildLock {
     pub closure_sha256: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VersionPin {
-    pub version: String,
-    pub sha256: String,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentPins {
-    pub kernel: SourcePins,
-    pub busybox: SourcePins,
-    pub dhcpcd: Option<SourcePins>,
-    pub setpriv: SourcePins,
+    pub engine: EnginePin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnginePin {
+    pub backend: String,
+    pub platform: Platform,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Cuda,
+    None,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,8 +152,6 @@ pub struct AssemblyPins {
     pub network_profile: NetworkProfile,
 }
 
-pub type SourcePins = VersionPin;
-
 impl Manifest {
     pub fn parse(input: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(input).context("manifest must be UTF-8")?;
@@ -181,48 +170,19 @@ impl Manifest {
             attribute_parts(package.attribute())?;
         }
         validate_repository(&self.build.nixpkgs.rev, &self.build.nixpkgs.nar_hash)?;
-        ensure!(self.build.overlays.len() <= 16, "too many overlays");
-        for overlay in &self.build.overlays {
-            for name in [&overlay.owner, &overlay.repo] {
-                ensure!(
-                    !name.is_empty()
-                        && name.len() <= 100
-                        && name
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
-                    "invalid overlay repository"
-                );
-            }
-            validate_repository(&overlay.rev, &overlay.nar_hash)?;
-        }
+        let engine = &self.components.engine;
+        ensure!(
+            matches!(
+                (engine.backend.as_str(), engine.platform),
+                ("vllm", Platform::Cuda) | ("mock", Platform::None)
+            ),
+            "unsupported engine backend/platform pair"
+        );
         if let Some(lock) = &self.build.lock {
             ensure!(
                 is_sha256(&lock.inputs_sha256) && is_sha256(&lock.closure_sha256),
                 "invalid build lock"
             );
-        }
-        ensure!(
-            self.assembly.network_profile != NetworkProfile::Dhcp
-                || self.components.dhcpcd.is_some(),
-            "DHCP network profile requires components.dhcpcd pins"
-        );
-        for pin in [
-            &self.components.kernel,
-            &self.components.busybox,
-            &self.components.setpriv,
-        ]
-        .into_iter()
-        .chain(self.components.dhcpcd.as_ref())
-        {
-            let parts = pin.version.split('.').collect::<Vec<_>>();
-            ensure!(
-                parts.len() == 3
-                    && parts.iter().all(|p| !p.is_empty()
-                        && p.bytes().all(|c| c.is_ascii_digit())
-                        && (*p == "0" || !p.starts_with('0'))),
-                "version must be exact major.minor.patch"
-            );
-            ensure!(is_sha256(&pin.sha256), "invalid source SHA-256");
         }
         Ok(())
     }
@@ -269,6 +229,101 @@ mod tests {
     const INPUT: &str = include_str!("../../manifest.toml");
 
     #[test]
+    fn engine_rejects_retired_disk_selector() {
+        let mut input: toml::Value = toml::from_str(INPUT).unwrap();
+        assert!(Manifest::parse(INPUT.as_bytes()).is_ok());
+        for bad in [
+            "",
+            "model",
+            "vdb",
+            "../vdb",
+            "/dev/vdb",
+            "vdb1",
+            "nvme0n2p1",
+            "nvme0n0",
+            "nvme01n1",
+            "nvme0n4294967296",
+            "loop0",
+            "ram0",
+            "vdb'$(id)",
+        ] {
+            input["components"]["engine"]
+                .as_table_mut()
+                .unwrap()
+                .insert("device".into(), bad.into());
+            assert!(
+                Manifest::parse(toml::to_string(&input).unwrap().as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_management_settings_are_not_accepted() {
+        for policy in ["true", "false", "{bucket='test-models'}"] {
+            let toml = format!("{INPUT}\nprivate_management = {policy}\n");
+            assert!(Manifest::parse(toml.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn only_reviewed_engine_platform_pairs_are_accepted() {
+        let input: toml::Value = toml::from_str(INPUT).unwrap();
+        for (backend, platform, valid) in [
+            ("vllm", "cuda", true),
+            ("mock", "none", true),
+            ("mock", "cuda", false),
+            ("vllm", "none", false),
+            ("mock", "unknown", false),
+            ("vllm", "../cuda", false),
+        ] {
+            let mut candidate = input.clone();
+            candidate["components"]["engine"]["backend"] = backend.into();
+            candidate["components"]["engine"]["platform"] = platform.into();
+            assert_eq!(
+                Manifest::parse(toml::to_string(&candidate).unwrap().as_bytes()).is_ok(),
+                valid
+            );
+        }
+        for key in ["backend", "platform"] {
+            let mut invalid = input.clone();
+            invalid["components"]["engine"]
+                .as_table_mut()
+                .unwrap()
+                .remove(key);
+            assert!(Manifest::parse(toml::to_string(&invalid).unwrap().as_bytes()).is_err());
+        }
+        for extra in [
+            "[components.kernel]\nmodules.node = ['nvidiaPackages.production']",
+            "[components.engine.args]\nbackend = 'vllm'",
+        ] {
+            assert!(Manifest::parse(format!("{INPUT}\n{extra}\n").as_bytes()).is_err());
+        }
+        for backend in ["pkgs.vllm", "celetixEngines.vllm", "../vllm", "unknown"] {
+            let mut invalid = input.clone();
+            invalid["components"]["engine"]["backend"] = backend.into();
+            assert!(Manifest::parse(toml::to_string(&invalid).unwrap().as_bytes()).is_err());
+        }
+        let mut missing = input;
+        missing["components"]
+            .as_table_mut()
+            .unwrap()
+            .remove("engine");
+        assert!(Manifest::parse(toml::to_string(&missing).unwrap().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn engine_selection_needs_no_serving_table_and_rejects_retired_settings() {
+        Manifest::parse(INPUT.as_bytes()).unwrap();
+        assert!(
+            Manifest::parse(
+                format!("{INPUT}\n[components.engine.serving]\nmodel='fixture'\n").as_bytes()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn committed_manifest_and_missing_lock_parse_but_old_schema_and_unknown_fields_fail() {
         Manifest::parse(INPUT.as_bytes()).unwrap();
         for text in [
@@ -299,8 +354,8 @@ mod tests {
             assert!(attribute_parts(path).is_err(), "{path}");
         }
         assert_eq!(
-            attribute_parts("rust-bin.stable.\"1.99.0\".minimal").unwrap(),
-            ["rust-bin", "stable", "1.99.0", "minimal"]
+            attribute_parts("tools.\"1.2.3\".minimal").unwrap(),
+            ["tools", "1.2.3", "minimal"]
         );
         assert_eq!(
             attribute_parts("glibc.static").unwrap(),
@@ -333,10 +388,13 @@ mod tests {
         let mut manifest = Manifest::parse(INPUT.as_bytes()).unwrap();
         manifest.build.nixpkgs.rev = "main".into();
         assert!(manifest.validate().is_err());
-        for version in ["stable", "1.2", "1.2.3-rc1", "01.2.3", "1.2.$(command)"] {
-            let mut manifest = Manifest::parse(INPUT.as_bytes()).unwrap();
-            manifest.components.setpriv.version = version.into();
-            assert!(manifest.validate().is_err());
+        for table in ["busybox", "dhcpcd", "setpriv", "kernel"] {
+            assert!(
+                Manifest::parse(
+                    format!("{INPUT}\n[components.{table}]\nversion='1.2.3'\n").as_bytes()
+                )
+                .is_err()
+            );
         }
         for hash in [
             "sha256-",

@@ -5,7 +5,7 @@ schema = 3
 [build]
 packages = [
     "gcc14Stdenv",
-    'rust-bin.stable."1.99.0".minimal',
+    "cargo",
     "bashInteractive",
     "coreutils",
     "findutils",
@@ -26,8 +26,6 @@ packages = [
     "git",
     "cacert",
     "nix",
-    "bubblewrap",
-    "passt",
     "util-linuxMinimal",
     "glibc.bin",
     "glibc.dev",
@@ -45,36 +43,17 @@ packages = [
 ]
 
 [build.nixpkgs]
-rev = "e764fc9a405871f1f6ca3d1394fb422e0a0c3951"
-nar_hash = "sha256-jEA8WggGKtMFeNeCKq3NK8cLEjJmG6/RLUElYYbBZ0E="
-
-# Generic upstream overlay input; package source/version/hash metadata stays upstream.
-[[build.overlays]]
-owner = "oxalica"
-repo = "rust-overlay"
-rev = "2ff7d39b901d79ee26d26f9fa32f90511eecaa0e"
-nar_hash = "sha256-z43rmhOmnCG4gN2EcSm4tzHUSRg7DG5SaGscYreafzg="
+rev = "ff8c1669a92f2e940794464130164ea73ed8c9a6"
+nar_hash = "sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM="
 
 [build.lock]
-inputs_sha256 = "12cda6e69a20057ace221974dbf3560336e4608488e606cc3f1b87c288eff9f1"
-closure_sha256 = "329831015b27a72d53ff8e46577466c08daff76acbe6a0f15d243309ad994795"
+inputs_sha256 = "40b91d274f636838a7f10efec89f87263fca3162119d4dc73f9afa3e76599062"
+closure_sha256 = "9029254edc0848832da6d88c484e977d8f065c0ed5940fd9ab254d6d544a023d"
 
-[components.kernel]
-version = "6.18.60"
-sha256 = "3c2f44ef6acc021a7ad444d9a2e6ec1ef488ff09368793d0004a6080f69d621e"
-
-[components.busybox]
-version = "1.38.0"
-sha256 = "34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2"
-
-[components.dhcpcd]
-version = "10.3.1"
-sha256 = "1aed450dfd22f280a64f7e5feee148d29727c292a3d1819287cf4f98b12d4a68"
-
-# setpriv is built from this util-linux source, never copied from a builder tool.
-[components.setpriv]
-version = "2.41.3"
-sha256 = "3330d873f0fceb5560b89a7dc14e4f3288bbd880e96903ed9b50ec2b5799e58b"
+# Node assembly embeds this engine in the ext4 initrd; CA builds do not realize it.
+[components.engine]
+backend = "vllm"
+platform = "cuda"
 
 [assembly]
 network_profile = "dhcp"

@@ -1,29 +1,24 @@
-//! Local-source image preparation. This caches artifacts, never attestation or
-//! revision approval. Run only with operator-approved build code/manifest pins,
-//! in a worker without CA credentials: the Nix launcher is not a secret sandbox.
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
-};
-
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
-
+//! Bind approved input identities to Nix results. No component cache or authorization state.
 use crate::{
-    Profile, Selection, Target, build,
-    components::{Dependency, nodekit::Nodekit},
+    Profile, Target,
+    artifact::Artifact,
     manifest::{Manifest, is_sha256},
     nix,
     providers::{Format, Provider},
-    recipe::{self, Recipe},
+    recipe::{self, Sources},
+    workspace::Nodekit,
 };
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{Read, Write as _},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::Path,
+};
+/// Internal cache inputs after local approval, never deserialized from the peer.
 pub struct Request {
-    #[serde(default)]
     pub target: Target,
     pub revision: String,
     pub provider: String,
@@ -34,40 +29,31 @@ pub struct Request {
 /// Fixed struct field order, with no JSON dictionaries or Quote-derived inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Identity {
-    target: Target,
-    revision: String,
-    provider: String,
+pub struct Identity {
+    pub target: Target,
+    pub revision: String,
+    pub provider: String,
     format: Option<String>,
     manifest_sha256: String,
     image_sha256: String,
     workspace_sha256: String,
     environment_sha256: String,
-    closure_sha256: String,
+    pub closure_sha256: String,
 }
 
 impl Identity {
-    fn key(&self) -> Result<String> {
+    pub fn key(&self) -> Result<String> {
         let mut bytes = b"nodekit:image-cache:v2\0".to_vec();
         bytes.extend(serde_json::to_vec(self)?);
         Ok(recipe::sha256(&bytes))
     }
-
-    fn producer(&self) -> &str {
-        if self.provider == "gcp" {
-            "gcp-assembly"
-        } else {
-            "assembly"
-        }
-    }
 }
 
-struct Captured {
-    source: Nodekit,
-    recipe: Recipe,
-    manifest: Manifest,
-    identity: Identity,
-    selection: Selection,
+pub struct Captured {
+    pub source: Nodekit,
+    pub sources: Sources,
+    pub manifest: Manifest,
+    pub identity: Identity,
 }
 
 impl Captured {
@@ -80,16 +66,11 @@ impl Captured {
         let profile = Profile::parse(&request.provider)?;
         let provider =
             profile.provider(request.format.as_deref().map(Format::parse).transpose()?)?;
-        let requirements = match &provider {
-            Some(provider) => provider.requirements(&manifest, request.target)?,
-            None => build::requirements(&manifest, request.target)?,
-        };
-        let recipe = Recipe::resolve(&manifest.build, &requirements)?;
-        // Executed image code must match its declared local source bytes.
-        recipe.sources.verify(root)?;
+        let sources = Sources::new();
+        sources.verify(root)?;
         let source = Nodekit::load(root, profile.as_str(), &request.revision)?
             .with_manifest(request.manifest.as_bytes())?;
-        let inputs = nix::Inputs::new(&manifest, &recipe)?;
+        let inputs = nix::Inputs::new(&manifest)?;
         let lock = inputs.check_lock(&manifest)?;
         let format = provider.as_ref().map(Provider::format);
         let identity = Identity {
@@ -98,78 +79,19 @@ impl Captured {
             provider: profile.as_str().into(),
             format: format.map(|format| format.as_str().into()),
             manifest_sha256: recipe::sha256(request.manifest.as_bytes()),
-            image_sha256: recipe.sources.hash(),
+            image_sha256: sources.hash(),
             workspace_sha256: source.source_hash().into(),
             environment_sha256: inputs.digest,
             closure_sha256: lock.closure_sha256.clone(),
         };
         Ok(Self {
             source,
-            recipe,
+            sources,
             manifest,
             identity,
-            selection: Selection {
-                profile,
-                target: request.target,
-                format,
-            },
         })
     }
-
-    fn build(&self, pending: &Path, manifest: &[u8]) -> Result<Dependency> {
-        let root = pending.join("workspace");
-        self.source.stage(&root, &self.recipe.sources)?;
-        self.recipe.sources.verify(&root)?;
-        let image = nix::build(
-            &root,
-            &self.manifest,
-            &self.recipe,
-            manifest,
-            self.selection,
-            &self.identity.revision,
-        )?;
-        self.recipe.sources.verify(&root)?;
-        let after = Nodekit::load(&root, &self.identity.provider, &self.identity.revision)?;
-        ensure!(
-            after.source_hash() == self.source.source_hash(),
-            "build source changed"
-        );
-        image.recheck()?;
-        Ok(image)
-    }
 }
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Complete {
-    inputs: Identity,
-    artifact_key: String,
-    payload_sha256: String,
-}
-
-impl Complete {
-    fn artifact_path(&self, entry: &Path) -> Result<PathBuf> {
-        ensure!(is_sha256(&self.artifact_key), "invalid cached artifact key");
-        Ok(entry
-            .join("workspace/target/image/artifacts")
-            .join(self.inputs.producer())
-            .join(&self.artifact_key))
-    }
-
-    fn open(entry: &Path, expected: &Identity) -> Result<Dependency> {
-        ensure!(fs::symlink_metadata(entry)?.is_dir(), "invalid cache entry");
-        let complete: Self =
-            serde_json::from_slice(&read_bounded(&entry.join("complete.json"), 16 * 1024)?)?;
-        ensure!(complete.inputs == *expected, "cached image inputs differ");
-        let image = Dependency::open(expected.producer(), complete.artifact_path(entry)?)?;
-        ensure!(
-            image.payload_hash()? == complete.payload_sha256,
-            "cached image payload differs"
-        );
-        Ok(image)
-    }
-}
-
 pub fn private_directory(path: &Path) -> Result<()> {
     if let Err(error) = fs::DirBuilder::new().mode(0o700).create(path)
         && error.kind() != std::io::ErrorKind::AlreadyExists
@@ -178,64 +100,12 @@ pub fn private_directory(path: &Path) -> Result<()> {
     }
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
-        metadata.is_dir() && metadata.mode() & 0o777 == 0o700,
+        metadata.is_dir()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o777 == 0o700,
         "cache directory must be private and not a symlink"
     );
     Ok(())
-}
-
-fn cached(
-    cache: &Path,
-    identity: &Identity,
-    build: impl FnOnce(&Path) -> Result<Dependency>,
-) -> Result<Dependency> {
-    private_directory(cache)?;
-    let locks = cache.join("locks");
-    private_directory(&locks)?;
-    let key = identity.key()?;
-    let lock_path = locks.join(&key);
-    if lock_path.try_exists()? {
-        ensure!(
-            fs::symlink_metadata(&lock_path)?.is_file(),
-            "invalid cache lock"
-        );
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(lock_path)?;
-    lock.lock().context("lock image preparation")?;
-    // Check only after taking the cross-process lock. A concurrent success is
-    // reused; a failed build leaves no complete entry to adopt.
-    let entry = cache.join(key);
-    match fs::symlink_metadata(&entry) {
-        Ok(_) => return Complete::open(&entry, identity),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let pending = tempfile::Builder::new()
-        .prefix(".pending-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(cache)?;
-    let image = build(pending.path())?;
-    image.expect(identity.producer())?;
-    image.recheck()?;
-    let complete = Complete {
-        inputs: identity.clone(),
-        artifact_key: image.key().into(),
-        payload_sha256: image.payload_hash()?,
-    };
-    ensure!(
-        image.root() == complete.artifact_path(pending.path())?,
-        "artifact outside preparation workspace"
-    );
-    publish_json(&pending.path().join("complete.json"), &complete)?;
-    fs::rename(pending.path(), &entry)?;
-    File::open(cache)?.sync_all()?;
-    Complete::open(&entry, identity)
 }
 
 pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -244,148 +114,272 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
         "input must be a regular file"
     );
     let mut bytes = Vec::new();
-    File::open(path)?
+    crate::stream_io::regular(path)?
         .take((limit + 1) as u64)
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= limit, "input exceeds limit");
     Ok(bytes)
 }
 
-pub fn publish_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let parent = path.parent().context("missing result parent")?;
-    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
-    pending.write_all(&serde_json::to_vec(value)?)?;
-    pending.as_file().sync_all()?;
-    pending.persist_noclobber(path)?;
-    File::open(parent)?.sync_all()?;
+// Serialize only lease registration and pruning. Nix still schedules builds.
+pub struct Graph {
+    pub dir: tempfile::TempDir,
+    pub appliance: bool,
+    _lease: File,
+}
+
+fn graph_key(name: &str) -> Option<&str> {
+    let (key, suffix) = name.strip_prefix("graph-")?.split_once('-')?;
+    (is_sha256(key) && suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric()))
+        .then_some(key)
+}
+
+fn inactive(dir: &File) -> std::io::Result<bool> {
+    match dir.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+// A caller still holding its job after image exits must be able to rehash the
+// disk. This marker can only prevent eviction, never select or authorize data.
+fn protect_jobs(jobs: &Path, held: &mut BTreeSet<String>) -> Result<()> {
+    if !jobs.try_exists()? {
+        return Ok(());
+    }
+    ensure!(jobs.canonicalize()? == jobs, "redirected jobs directory");
+    let guard = File::open(jobs)?;
+    guard.lock_shared()?;
+    for item in fs::read_dir(jobs)? {
+        let item = item?;
+        if !item.file_type()?.is_dir() {
+            continue;
+        }
+        let path = item.path();
+        let marker = path.join(".cache-key");
+        if !marker.try_exists()? {
+            continue;
+        }
+        let dir = File::open(&path)?;
+        if !inactive(&dir)? {
+            let graph = String::from_utf8(read_bounded(&marker, 77)?)?;
+            if !graph.is_empty() {
+                ensure!(graph_key(&graph).is_some(), "invalid live graph lease");
+                held.insert(graph);
+            }
+        }
+    }
     Ok(())
 }
 
-#[derive(Serialize)]
-struct Output<'a> {
-    key: String,
-    inputs: &'a Identity,
-    artifact: &'a Path,
+fn prune_roots(roots: &Path, held: &BTreeSet<String>, keep: usize) -> Result<()> {
+    let mut groups = BTreeMap::new();
+    for entry in fs::read_dir(roots)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let (key, producer) = if let Some(k) = name.strip_prefix("native-") {
+            (k, "native")
+        } else if let Some(k) = name.strip_prefix("archive-") {
+            (k, "gcp-archive")
+        } else {
+            (name, "gcp")
+        };
+        if !is_sha256(key) || held.contains(key) || !entry.file_type()?.is_symlink() {
+            continue;
+        }
+        let to = fs::read_link(entry.path())?;
+        let Some(to) = to.to_str() else { continue };
+        if !nix::store_path(to)
+            || !["node", "ca"].iter().any(|role| {
+                to.split_once('-')
+                    .is_some_and(|(_, name)| name == format!("nodekit-{producer}-{role}-{key}"))
+            })
+        {
+            continue;
+        }
+        let time = entry.metadata()?.modified()?;
+        let (latest, paths) = groups.entry(key.to_owned()).or_insert((time, Vec::new()));
+        *latest = (*latest).max(time);
+        paths.push(entry.path());
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_unstable_by(|(a, (ta, _)), (b, (tb, _))| (tb, b).cmp(&(ta, a)));
+    for (_, (_, links)) in groups.into_iter().skip(keep) {
+        for link in links {
+            fs::remove_file(link)?;
+        }
+    }
+    Ok(())
+}
+
+impl Graph {
+    fn register(dir: &tempfile::TempDir, job: &File) -> Result<()> {
+        use rustix::fs::{Mode, OFlags, openat};
+        match openat(
+            job,
+            ".cache-key",
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let mut marker = File::from(fd);
+                let meta = marker.metadata()?;
+                ensure!(
+                    meta.is_file()
+                        && meta.nlink() == 1
+                        && meta.len() == 0
+                        && meta.uid() == rustix::process::geteuid().as_raw(),
+                    "invalid job lease"
+                );
+                // A cancelled worker may still be draining this specific graph.
+                // Its key alone must not pin every failed retry of that key.
+                let name = dir
+                    .path()
+                    .file_name()
+                    .ok_or_else(|| anyhow::anyhow!("missing graph name"))?;
+                marker.write_all(name.as_encoded_bytes())?;
+            }
+            Err(rustix::io::Errno::NOENT) => (), // standalone CLI job
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    fn create(cache: &Path, key: &str, job: Option<&File>) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        ensure!(is_sha256(key), "invalid graph identity");
+        let guard = File::open(cache)?;
+        guard.lock()?;
+        let appliance = job.is_some() && nix::appliance_store(cache)?;
+        let mut jobs = BTreeSet::new();
+        protect_jobs(&cache.with_file_name("jobs"), &mut jobs)?;
+        let mut held = BTreeSet::from([key.to_owned()]);
+        for entry in fs::read_dir(cache)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(owner) = graph_key(name) else {
+                continue;
+            };
+            if jobs.contains(name) {
+                continue;
+            }
+            let dir = match rustix::fs::open(
+                entry.path(),
+                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => File::from(fd),
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if inactive(&dir)? {
+                // TempDir may have been removed between enumeration and locking.
+                if let Err(error) = fs::remove_dir_all(entry.path())
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error.into());
+                }
+            } else {
+                held.insert(owner.to_owned());
+            }
+        }
+        held.extend(
+            jobs.iter()
+                .filter_map(|name| graph_key(name).map(str::to_owned)),
+        );
+        let roots = cache.join("roots");
+        private_directory(&roots)?;
+        // The volatile CA store cannot retain several complete Node disks.
+        prune_roots(&roots, &held, if appliance { 0 } else { 4 })?;
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("graph-{key}-"))
+            .rand_bytes(6)
+            .tempdir_in(cache)?;
+        let lease = File::open(dir.path())?;
+        lease.lock_shared()?;
+        if let Some(job) = job {
+            Self::register(&dir, job)?;
+        }
+        Ok(Self {
+            dir,
+            appliance,
+            _lease: lease,
+        })
+    }
 }
 
 pub struct Prepared {
     pub key: String,
-    pub image: Dependency,
+    pub image: Artifact,
     inputs: Identity,
-    manifest: Manifest,
-    recipe: Recipe,
+    // Keep the toolchain GC root live through firmware and disk inspection.
+    _tools: Graph,
 }
 
 impl Prepared {
-    pub fn environment(&self) -> Result<tempfile::TempDir> {
-        nix::verification_environment(&self.manifest, &self.recipe)
-    }
-
-    pub fn write_expected(
+    pub fn encode_expected(
         &self,
-        result: &Path,
         measurements: &crate::providers::gcp::Expected,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         #[derive(Serialize)]
-        struct ExpectedOutput<'a> {
-            #[serde(flatten)]
-            prepared: Output<'a>,
+        struct Output<'a> {
+            key: &'a str,
+            inputs: &'a Identity,
+            artifact: &'a Path,
             payload_sha256: String,
             measurements: &'a crate::providers::gcp::Expected,
         }
-        publish_json(
-            result,
-            &ExpectedOutput {
-                prepared: Output {
-                    key: self.key.clone(),
-                    inputs: &self.inputs,
-                    artifact: self.image.root(),
-                },
-                payload_sha256: self.image.payload_hash()?,
-                measurements,
-            },
-        )
-    }
-
-    pub fn write(&self, result: &Path) -> Result<()> {
-        publish_json(
-            result,
-            &Output {
-                key: self.key.clone(),
-                inputs: &self.inputs,
-                artifact: self.image.root(),
-            },
-        )
+        Ok(serde_json::to_vec(&Output {
+            key: &self.key,
+            inputs: &self.inputs,
+            artifact: self.image.root(),
+            payload_sha256: self.image.payload_hash()?,
+            measurements,
+        })?)
     }
 }
 
-pub fn prepare(source: &Path, cache: &Path, request: &Request) -> Result<Prepared> {
+pub fn prepare(
+    source: &Path,
+    request: &Request,
+    approved: &[u8],
+    deployment: bool,
+    job: Option<&File>,
+) -> Result<Prepared> {
     let captured = Captured::local(source, request)?;
-    let image = cached(cache, &captured.identity, |pending| {
-        captured.build(pending, request.manifest.as_bytes())
-    })?;
+    ensure!(
+        read_bounded(&source.join("manifest.toml"), 64 * 1024)? == approved,
+        "approval manifest changed before build"
+    );
+    let cache = source.join("target/image/cache");
+    fs::create_dir_all(source.join("target/image"))?;
+    private_directory(&cache)?;
+    ensure!(cache.canonicalize()? == cache, "redirected image cache");
+    let key = captured.identity.key()?;
+    let tools = Graph::create(&cache, &key, job)?;
+    let release =
+        (job.is_none() && request.revision != crate::workspace::TEST_REVISION).then_some(source);
+    let image = nix::build(&captured, &cache, &key, &tools, deployment, release)?;
+    captured.sources.verify(source)?;
+    let after = Nodekit::load(source, &request.provider, &request.revision)?;
+    after.check_manifest(approved)?;
+    ensure!(
+        after
+            .with_manifest(request.manifest.as_bytes())?
+            .source_hash()
+            == captured.source.source_hash(),
+        "changed approved workspace"
+    );
     Ok(Prepared {
-        key: captured.identity.key()?,
+        key,
         image,
         inputs: captured.identity,
-        manifest: captured.manifest,
-        recipe: captured.recipe,
+        _tools: tools,
     })
 }
-
-pub fn paths(source: &Path, cache: &Path, result: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    let source = source.canonicalize()?;
-    private_directory(cache)?;
-    let cache = cache.canonicalize()?;
-    let result = std::path::absolute(result)?;
-    let result = result
-        .parent()
-        .context("missing result parent")?
-        .canonicalize()?
-        .join(result.file_name().context("missing result filename")?);
-    ensure!(
-        (!result.starts_with(&source) || result.starts_with(source.join("target/image/jobs")))
-            && !result.starts_with(&cache),
-        "result must be outside source inputs and artifact cache"
-    );
-    ensure!(
-        !result.try_exists()?,
-        "result already exists; use a fresh result path"
-    );
-    Ok((source, cache, result))
-}
-
-pub fn command(args: &[String]) -> Result<()> {
-    let [
-        source_flag,
-        source,
-        cache_flag,
-        cache,
-        request_flag,
-        request,
-        result_flag,
-        result,
-    ] = args
-    else {
-        bail!(
-            "usage: image prepare --source <local-workspace> --cache <private-directory> --request <json-file> --result <json-file>"
-        );
-    };
-    ensure!(
-        source_flag == "--source"
-            && cache_flag == "--cache"
-            && request_flag == "--request"
-            && result_flag == "--result",
-        "invalid prepare arguments"
-    );
-    let request: Request = serde_json::from_slice(&read_bounded(Path::new(request), 512 * 1024)?)?;
-    let (source, cache, result) = paths(Path::new(source), Path::new(cache), Path::new(result))?;
-    let prepared = prepare(&source, &cache, &request)?;
-    prepared.write(&result)?;
-    println!("Prepared image: {}", prepared.image.root().display());
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "../../tests/image/cache.rs"]
 mod tests;

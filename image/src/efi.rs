@@ -5,8 +5,6 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha384};
 
-pub const POLICY: &str = "efi=linux-stub,amd64,unsigned\nroot=ext4-initrd-ram0\ncmdline=builtin-override\nexternal-initrd=EFI/BOOT/initrd.gz\nboot_verified=false\n";
-
 pub fn verify(image: &[u8], kernel: &[u8]) -> Result<()> {
     ensure!(
         image == kernel,

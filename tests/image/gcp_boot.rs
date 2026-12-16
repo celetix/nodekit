@@ -19,6 +19,10 @@ fn seal(header: &mut [u8], entries: &[u8]) {
     put32(header, 16, crc32(&header[..HEADER]));
 }
 
+fn gpt_event(h: &[u8], e: &[u8]) -> Result<Vec<u8>> {
+    gpt_event_for(h, e, esp::Geometry::for_disk(DISK_BYTES)?)
+}
+
 fn fixture() -> (Vec<u8>, Vec<u8>) {
     let mut header = vec![0; 512];
     header[..8].copy_from_slice(b"EFI PART");
@@ -40,6 +44,53 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
     entries[56..62].copy_from_slice(b"E\0F\0I\0");
     seal(&mut header, &entries);
     (header, entries)
+}
+
+#[test]
+fn producer_guids_bind_both_native_digests() {
+    let (mut header, mut entries) = fixture();
+    header[56..72].copy_from_slice(&0x2cd8_0955_ffc2_7583_83ab_ecd1_2156_ddb1_u128.to_be_bytes());
+    entries[16..32].copy_from_slice(&0x1a80_4f09_df7d_4382_87b7_856c_020b_afd4_u128.to_be_bytes());
+    seal(&mut header, &entries);
+    let kernel = "a".repeat(64);
+    let initrd = "b".repeat(64);
+    let geometry = esp::Geometry::for_disk(DISK_BYTES).unwrap();
+    let event = canonical_gpt(geometry, &kernel, &initrd).unwrap();
+    assert_eq!(event, gpt_event(&header, &entries).unwrap());
+    assert_ne!(event, canonical_gpt(geometry, &initrd, &kernel).unwrap());
+    entries[16] ^= 1;
+    seal(&mut header, &entries);
+    assert_ne!(event, gpt_event(&header, &entries).unwrap());
+}
+
+#[test]
+fn diskless_split_payload_matches_the_recorded_direct_efi_event() {
+    // The original 5 GiB disk was built by sfdisk and measured through its ESP.
+    // No disk, Quote or expected event bytes enter the synthetic GPT producer.
+    let geometry = esp::Geometry::for_payload(4_969_984, 4_909_962_270).unwrap();
+    let event = canonical_gpt(
+        geometry,
+        "e004eb201121539fd40798558c99d3a9856341a45a297a04c8c20b80b31e48da",
+        "8826e9720aaf0c0d75a43bf588a3a80018e2211e3da89a1f402f5d09b1f6086a",
+    )
+    .unwrap();
+    assert_eq!(event.len(), 228);
+    assert_eq!(
+        <[u8; 48]>::from(Sha384::digest(&event)),
+        digest(
+            "fd86bfe5437ffa8d55231fdd3b051ca70b3e7ce82e76760e766fc79954ff237d5ccf621691fb9c83b56522104a5cdae1"
+        )
+    );
+    let kernel = digest(
+        "98a355f712b361e2db626834d50011802048d836ef0efdb265fd08e3a6b0a20e4ade36b58d82834c599a70fffd886980",
+    );
+    let [rtmr1, _] = register_digests(&event, &kernel, &[0; 48], &[]).unwrap();
+    assert_eq!(
+        rtmr1,
+        digest(
+            "8388fccd2779bd0e37df6e899b5b2e8870a49d961e4e122c918f6c548104195c63d0dbcdf4c18fd4a3ee86fa48aa2936"
+        )
+    );
 }
 
 #[test]
@@ -168,12 +219,63 @@ fn initrd_and_exact_load_options_extend_in_order_without_event_labels() {
 }
 
 #[test]
+#[ignore = "completed split GCP build; offline artifact expectations, no hardware evidence"]
+fn split_disk_measurement_matches_single_native_gzip_event() {
+    let root = std::path::PathBuf::from(std::env::var_os("NODEKIT_TEST_IMAGE_WORKSPACE").unwrap());
+    let state = root.join("target/image");
+    let records = std::fs::read(state.join("environment/closure.json")).unwrap();
+    let (digest, paths) = crate::nix::closure_digest(&records).unwrap();
+    let manifest =
+        crate::manifest::Manifest::parse(&std::fs::read(root.join("manifest.toml")).unwrap())
+            .unwrap();
+    assert_eq!(digest, manifest.build.lock.unwrap().closure_sha256);
+    let tools =
+        serde_json::from_slice(&std::fs::read(state.join("environment/toolchain")).unwrap())
+            .unwrap();
+    crate::environment::install(tools, &paths).unwrap();
+    let disk =
+        std::path::PathBuf::from(std::env::var_os("NODEKIT_TEST_GCP_MEASURE_IMAGE").unwrap())
+            .canonicalize()
+            .unwrap();
+    let (_, key) = disk
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit_once('-')
+        .unwrap();
+    let deployed = crate::artifact::Artifact::open(&disk, key, crate::Target::Node, true).unwrap();
+    let initrd = state
+        .join("cache/roots")
+        .join(format!("native-{key}"))
+        .join("initrd.gz")
+        .canonicalize()
+        .unwrap();
+    let native =
+        crate::artifact::Artifact::open(initrd.parent().unwrap(), key, crate::Target::Node, false)
+            .unwrap();
+    assert_eq!(initrd, native.file("initrd.gz").unwrap());
+    let [rtmr1, rtmr2] = reconstruct(&deployed.root().join("disk.raw"), &[]).unwrap();
+    assert_eq!(from_native(&native, &[]).unwrap(), [rtmr1, rtmr2]);
+    let mut hash = Sha384::new();
+    let size = std::io::copy(&mut File::open(initrd).unwrap(), &mut hash).unwrap();
+    assert!(
+        size > esp::FAT_MAX,
+        "fixture did not exercise actual FAT32 splitting"
+    );
+    let mut register = Rtmr::new();
+    register.extend(&hash.finalize().into());
+    assert_eq!(register.finish(), rtmr2);
+    println!("native gzip bytes={size} disk RTMR1={rtmr1:02x?} disk RTMR2={rtmr2:02x?}");
+}
+
+#[test]
 #[ignore = "verified GCP artifact, approved firmware fixture and native mtools required"]
 fn google_tcb_policy_uses_binding_instead_of_all_register_measurements() {
     use crate::providers::{Format, Provider, gcp};
     let path = std::env::var_os("NODEKIT_TEST_GCP_MEASURE_IMAGE").expect("GCP artifact");
     let firmware = std::env::var_os("NODEKIT_TEST_GCP_FIRMWARE_FILE").expect("firmware fixture");
-    let image = crate::components::Dependency::open("gcp-assembly", path.into()).unwrap();
+    let image = crate::artifact::Artifact::from_disk(std::path::Path::new(&path)).unwrap();
     let provider = gcp::Gcp::new(Format::IntelTdxV4).unwrap();
     let approved = "624ac419f063f0d17a261e6ba512174cd174194ffd06e72531dce3514ec7e148aa876331b95dfa20cd4341004b280fb1";
     let mut inputs = gcp::Inputs {
@@ -240,7 +342,16 @@ fn google_tcb_policy_uses_binding_instead_of_all_register_measurements() {
 fn historical_direct_efi_artifact_matches_previously_authenticated_quotes() {
     let root = std::env::var_os("NODEKIT_TEST_BOOT_REFERENCE").expect("historical fixtures");
     let disk = Path::new(&root).join("disk.raw");
-    let [rtmr1, rtmr2] = reconstruct(&disk, &[]).unwrap();
+    // Explicit historical one-file profile only; production never falls back on a missing slot.
+    let gpt = validated_gpt(&File::open(&disk).unwrap()).unwrap();
+    let kernel = crate::efi::measurement(&extract_payload(&disk, EFI_PATH).unwrap()).unwrap();
+    let [rtmr1, rtmr2] = registers(
+        &gpt,
+        &kernel,
+        &extract_payload(&disk, INITRD_PATH).unwrap(),
+        &[],
+    )
+    .unwrap();
     // Two quotes from one historical boot, not a firmware approval allowlist.
     assert_eq!(
         rtmr1,

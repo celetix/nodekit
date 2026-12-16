@@ -11,12 +11,6 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    manifest::Manifest,
-    nix::{Inputs, Job},
-    recipe::{self, Recipe},
-};
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolInventory {
@@ -28,20 +22,39 @@ pub struct ToolInventory {
 
 impl ToolInventory {
     pub fn validate(&self, store_paths: &[PathBuf]) -> Result<()> {
-        for name in ["gcc", "rustc", "cargo", "bash"] {
+        const REQUIRED: &[&str] = &[
+            "env",
+            "sh",
+            "nix",
+            "nix-store",
+            "debugfs",
+            "e2fsck",
+            "mke2fs",
+            "gzip",
+            "mcopy",
+            "mdir",
+            "sfdisk",
+            "tar",
+            "curl",
+            "git",
+        ];
+        ensure!(
+            self.tools.len() == REQUIRED.len(),
+            "unexpected tool inventory"
+        );
+        ensure!(self.certificate.is_file(), "missing certificate bundle");
+        for &name in REQUIRED {
             ensure!(
                 self.tools.contains_key(name),
                 "missing environment tool: {name}"
             );
         }
         for (name, value) in &self.tools {
-            ensure!(
-                !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
-                "invalid tool name"
-            );
             let path = Path::new(value);
             ensure!(
-                path.is_file() && within(path, store_paths)?,
+                path.file_name().is_some_and(|file| file == name.as_str())
+                    && path.is_file()
+                    && within(path, store_paths)?,
                 "tool outside verified store: {name}"
             );
             ensure!(
@@ -62,23 +75,11 @@ impl ToolInventory {
         Ok(())
     }
 
-    pub fn stage_tools(&self, root: &Path, store_paths: &[PathBuf]) -> Result<()> {
-        self.validate(store_paths)?;
-        fs::create_dir(root)?;
-        for (name, source) in &self.tools {
-            std::os::unix::fs::symlink(source, root.join(name))?;
-        }
-        for name in ["sh", "bash", "env", "mount", "unshare", "cargo"] {
-            ensure!(
-                root.join(name).is_file(),
-                "missing required pinned tool: {name}"
-            );
-        }
-        Ok(())
-    }
-
     pub fn command(&self, name: &str) -> Command {
-        let executable = self.tools.get(name).map_or(name, String::as_str);
+        let executable = self
+            .tools
+            .get(name)
+            .map_or("/__nodekit_unapproved_tool__", String::as_str);
         let mut command = Command::new(executable);
         command
             .env_clear()
@@ -87,11 +88,7 @@ impl ToolInventory {
             .env("LANG", "C")
             .env("TZ", "UTC")
             .env("SSL_CERT_FILE", &self.certificate)
-            .env("CURL_CA_BUNDLE", &self.certificate)
-            .env("GIT_SSL_CAINFO", &self.certificate)
-            .env("CARGO_HTTP_CAINFO", &self.certificate)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            .env("CURL_CA_BUNDLE", &self.certificate);
         command
     }
 }
@@ -115,95 +112,21 @@ fn within(path: &Path, roots: &[PathBuf]) -> Result<bool> {
     Ok(true)
 }
 
-struct Installed {
-    tools: ToolInventory,
-    store_paths: Vec<PathBuf>,
-    variables: BTreeMap<String, String>,
+static TOOLS: OnceLock<ToolInventory> = OnceLock::new();
+
+pub fn install(tools: ToolInventory, paths: &[PathBuf]) -> Result<()> {
+    tools.validate(paths)?;
+    TOOLS
+        .set(tools)
+        .map_err(|_| anyhow::anyhow!("verification tools already installed"))
 }
-
-static INSTALLED: OnceLock<Installed> = OnceLock::new();
-
-pub fn install(
-    tools: ToolInventory,
-    store_paths: Vec<PathBuf>,
-    state: &Path,
-    from_shell: bool,
-) -> Result<()> {
-    tools.validate(&store_paths)?;
-    let mut variables = BTreeMap::new();
-    if from_shell {
-        // Only the generated, host-scrubbed stdenv may supply wrapper/hook values.
-        // Do not forward arbitrary CARGO_*, RUST*, LD_* or user startup settings.
-        for (key, value) in env::vars() {
-            if key.starts_with("NIX_CFLAGS_COMPILE")
-                || key.starts_with("NIX_LDFLAGS")
-                || key.starts_with("NIX_HARDENING_ENABLE")
-                || key.starts_with("NIX_CC_WRAPPER_TARGET")
-                || key.starts_with("NIX_BINTOOLS_WRAPPER_TARGET")
-                || [
-                    "NIX_CC",
-                    "NIX_BINTOOLS",
-                    "PKG_CONFIG_PATH",
-                    "PKG_CONFIG_FOR_BUILD",
-                    "PKG_CONFIG",
-                    "CONFIG_SHELL",
-                ]
-                .contains(&key.as_str())
-            {
-                for suffix in value.split("/nix/store/").skip(1) {
-                    let name = suffix
-                        .split(|c: char| {
-                            c == '/' || c == ':' || c == '\'' || c == '"' || c.is_whitespace()
-                        })
-                        .next()
-                        .unwrap_or_default();
-                    ensure!(
-                        within(&Path::new("/nix/store").join(name), &store_paths)?,
-                        "shell references an unlocked store input in {key}"
-                    );
-                }
-                variables.insert(key, value);
-            }
-        }
-    }
-    for (key, value) in [
-        ("HOME", state.join("home").display().to_string()),
-        ("TMPDIR", state.join("tmp").display().to_string()),
-        ("SHELL", tools.tools["bash"].clone()),
-        ("CONFIG_SHELL", tools.tools["bash"].clone()),
-    ] {
-        variables.insert(key.into(), value);
-    }
-    fs::create_dir_all(state.join("home"))?;
-    fs::create_dir_all(state.join("tmp"))?;
-    INSTALLED
-        .set(Installed {
-            tools,
-            store_paths,
-            variables,
-        })
-        .map_err(|_| anyhow::anyhow!("environment already installed"))?;
-    Ok(())
-}
-
-pub fn contains(path: &Path) -> bool {
-    INSTALLED
-        .get()
-        .is_some_and(|installed| within(path, &installed.store_paths).unwrap_or(false))
-}
-
 pub fn inventory() -> Result<&'static ToolInventory> {
-    INSTALLED
-        .get()
-        .map(|i| &i.tools)
-        .context("verified environment is not installed")
+    TOOLS.get().context("missing verified tool inventory")
 }
 
 pub fn tool(name: &str) -> Command {
-    if let Some(installed) = INSTALLED.get() {
-        let mut command = installed.tools.command(name);
-        command.envs(&installed.variables);
-        return command;
+    if let Some(tools) = TOOLS.get() {
+        return tools.command(name);
     }
     // Unit fixtures may probe native tools without claiming an approved image
     // environment. The production executable has no ambient PATH fallback.
@@ -221,72 +144,22 @@ pub fn tool(name: &str) -> Command {
     Command::new("/__nodekit_verified_environment_missing__")
 }
 
-pub fn verify(manifest: &Manifest, recipe: &Recipe, bytes: &[u8], job: &Job) -> Result<()> {
-    ensure!(
-        cfg!(all(target_os = "linux", target_arch = "x86_64")),
-        "internal build requires native x86_64 Linux"
-    );
-    ensure!(
-        fs::read_link("/proc/self/ns/net")? != job.parent_net_namespace,
-        "build network namespace was not isolated"
-    );
-    for (path, tool) in [
-        ("/bin/sh", "sh"),
-        ("/usr/bin/env", "env"),
-        ("/usr/sbin/mke2fs", "mke2fs"),
-    ] {
-        ensure!(
-            Path::new(path).canonicalize()?
-                == job.state.join("tool-bin").join(tool).canonicalize()?,
-            "host tool facade is not installed: {path}"
-        );
-    }
-    ensure!(
-        env::current_dir()?.canonicalize()? == job.workspace.canonicalize()?,
-        "wrong source snapshot"
-    );
-    ensure!(
-        recipe::sha256(bytes) == job.manifest_sha256 && recipe.sources.hash() == job.recipe_sha256,
-        "source changed while preparing Nix environment"
-    );
-    let inputs = Inputs::new(manifest, recipe)?;
-    let lock = inputs.check_lock(manifest)?;
-    ensure!(
-        lock.inputs_sha256 == job.inputs_sha256 && lock.closure_sha256 == job.closure_sha256,
-        "wrong job lock"
-    );
-    let shell_inventory = env::var("NODEKIT_TOOL_INVENTORY")
-        .context("internal build must be launched by nix develop")?;
-    ensure!(
-        Path::new(&shell_inventory) == job.inventory,
-        "wrong Nix shell inventory"
-    );
-    let tools: ToolInventory = serde_json::from_slice(&fs::read(&job.inventory)?)?;
-    install(tools, job.store_paths.clone(), &job.state, true)?;
-    let rust = crate::source::capture(tool("rustc").args(["--version", "--verbose"]))?;
-    ensure!(
-        rust.lines()
-            .any(|l| l == format!("host: {}", recipe::RUST_HOST)),
-        "unexpected Rust toolchain"
-    );
-    let compiler = &inventory()?.tools["gcc"];
-    ensure!(
-        crate::source::capture(tool(compiler).arg("-dumpmachine"))?.trim() == recipe::RUST_HOST,
-        "unexpected GCC target"
-    );
-    let reports = recipe.check_components()?;
-    let report = json_report(job, &rust, &reports)?;
-    fs::write(job.state.join("environment/build-environment.json"), report)?;
+pub fn run(command: &mut Command) -> Result<()> {
+    let status = command
+        .status()
+        .with_context(|| format!("start {command:?}"))?;
+    ensure!(status.success(), "{command:?} failed: {status}");
     Ok(())
 }
 
-fn json_report(job: &Job, rust: &str, reports: &BTreeMap<&str, String>) -> Result<Vec<u8>> {
-    let installed = INSTALLED.get().context("missing environment")?;
-    Ok(serde_json::to_vec_pretty(&serde_json::json!({
-        "status":"verified-build-environment-not-guest-attestation", "nixVersion":job.nix_version,
-        "target":job.target,
-        "manifestSha256":job.manifest_sha256, "recipeSha256":job.recipe_sha256,
-        "inputsSha256":job.inputs_sha256, "closureSha256":job.closure_sha256,
-        "rust":rust, "tools":installed.tools, "variables":installed.variables, "components":reports,
-    }))?)
+pub fn capture(command: &mut Command) -> Result<String> {
+    let output = command
+        .output()
+        .with_context(|| format!("start {command:?}"))?;
+    ensure!(
+        output.status.success(),
+        "{command:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?)
 }
