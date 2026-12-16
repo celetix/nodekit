@@ -11,9 +11,8 @@ INIT = ROOT / "image/init/init.sh"
 class InitramfsTests(unittest.TestCase):
     def test_common_init_template_scaffold_is_valid_shell(self):
         source = INIT.read_text()
-        # The case-arm insertion is not itself shell syntax. Rust tests parse
-        # both complete rendered targets; this checks the common scaffold only.
-        subprocess.run(["/bin/sh", "-n"], input=source.replace("@APPLICATION_EXEC@", ""), text=True, check=True)
+        # Rust tests also parse both complete rendered targets.
+        subprocess.run(["/bin/sh", "-n"], input=source, text=True, check=True)
         self.assertEqual(source.splitlines()[0], "#!/bin/busybox-init sh")
         self.assertIn("SELF=/init", source)
         self.assertFalse((ROOT / "image/init/initramfs.sh").exists())
@@ -99,14 +98,53 @@ class InitramfsTests(unittest.TestCase):
         self.assertIn('preparation_fds=0', service)
         self.assertNotIn('LOADER=', source)
         self.assertNotIn('LIBRARIES=', source)
-        self.assertIn('SETPRIV=/proc/self/fd/6', source)
+        self.assertIn('SETPRIV=/proc/self/fd/7', source)
         self.assertIn('dump=$(clean "$SETPRIV" --dump)', source)
-        self.assertIn('for descriptor in 4 5 6; do', source)
-        self.assertIn('exec 4</bin 5<"$SELF" 6<"$SETPRIV" 7<&- 8<&-', source)
+        self.assertIn('for descriptor in 5 6 7; do', source)
+        self.assertIn('exec 5</bin 6<"$SELF" 7<"$SETPRIV" 8<&-', source)
         self.assertNotIn('4|5|6|7|8)', source)
         self.assertIn('check_preparation_fds', source)
         self.assertIn('sandbox=/run/root-$role', source)
         self.assertNotIn('/run/nodekit-root-', source)
+
+    def test_node_engine_uses_one_shot_enrolled_launch_and_no_sibling(self):
+        node = (INIT.parent / 'node.sh').read_text()
+        subprocess.run(['/bin/sh', '-n'], input=node, text=True, check=True)
+        for old in ('--role engine', 'engine_supervise()', 'engine_reader=', 'prepare_engine_reader'):
+            self.assertNotIn(old, node + INIT.read_text())
+        launch = node.split('--engine-launch:4)', 1)[1].split('--engine-namespace:3)', 1)[0]
+        self.assertLess(launch.index('exec 3<&-'), launch.index('cgroup.procs'))
+        self.assertLess(launch.index('cgroup.procs'), launch.index('unshare'))
+        self.assertIn('[ "$target" -ef /proc/self/fd/0 ] || continue', node)
+        self.assertIn('mount_view -o rbind "$selected" "$sandbox/model"', node)
+        self.assertIn('mount_view -o remount,bind,ro,nosuid,nodev,noexec none "$sandbox/model"', node)
+        self.assertLess(node.index('fail model-mount-changed'), node.index('exec 0</dev/null'))
+        self.assertIn('--bounding-set=-all --inh-caps=-all --ambient-caps=-all', node)
+        self.assertIn('fail engine-capabilities', node)
+        self.assertNotIn('sys_admin', (INIT.parent / 'ca.sh').read_text())
+        self.assertNotIn('sys_admin', INIT.read_text())
+        caps = sum(1 << bit for bit in (6, 7, 8, 10, 12, 21))
+        self.assertIn(f'engine_cap_mask={caps:016x}', node)
+
+    def test_model_fd_budget_is_set_before_the_node_privilege_drop(self):
+        node = (INIT.parent / 'node.sh').read_text()
+        outer = node.split('enter_target_outer() {', 1)[1].split('\n}', 1)[0]
+        self.assertNotIn('if [ -d /run/engine-image ]; then', node)
+        self.assertIn('[ -d /run/engine-image ] || fail missing-engine-image', node)
+        prepare = node.split('prepare_target() {', 1)[1].split('\n}', 1)[0]
+        self.assertNotIn('return 0', prepare)
+        self.assertIn('engine_open_regular /opt/nodekit/engine.squashfs 444', prepare)
+        self.assertIn('fail missing-engine-loop', prepare)
+        self.assertIn('ulimit -n 16384 || fail descriptor-limit', outer)
+        self.assertNotIn('ulimit -n', INIT.read_text())
+        self.assertIn('ulimit -n 8192', (INIT.parent / 'ca.sh').read_text())
+
+    def test_file_locking_is_not_conditional_on_dhcp(self):
+        kernel = INIT.parent.parent / 'config/kernel'
+        self.assertIn('CONFIG_FILE_LOCKING=y', (kernel / 'base.config').read_text().splitlines())
+        producer = (INIT.parent.parent / 'nix/linux.nix').read_text()
+        self.assertNotIn('CONFIG_FILE_LOCKING', producer)
+        self.assertIn('lib.optionalString dhcp "CONFIG_PACKET=y\\n"', producer)
 
     def test_no_disk_root_or_device_mapper_boot_path_remains(self):
         source = INIT.read_text()
@@ -116,7 +154,7 @@ class InitramfsTests(unittest.TestCase):
     def test_node_identity_database_keeps_passwd_and_only_ca_adds_group_file(self):
         assembly = (ROOT / "image/src/assembly.rs").read_text()
         self.assertIn('"etc/passwd"', assembly)
-        self.assertRegex(assembly, r'if self.target == Target::Ca \{\s*tree.text\(\s*"etc/group"')
+        self.assertRegex(assembly, r'if target == Target::Ca \{\s*tree.text\(\s*"etc/group"')
         self.assertNotIn("/etc/group", INIT.read_text())
         self.assertNotIn('"etc/os-release"', assembly)
         self.assertNotIn('"etc/mtab"', assembly)
@@ -124,16 +162,18 @@ class InitramfsTests(unittest.TestCase):
         self.assertNotIn('/etc/nsswitch.conf', INIT.read_text())
         self.assertNotIn('dhcpcd:x:', assembly)
         self.assertNotIn('Kernel::embed(', assembly)
-        self.assertIn('ext4::build(', assembly)
+        self.assertIn('ext4::verify(', assembly)
+        self.assertNotIn('ext4::build(', assembly)
         self.assertNotIn('uki::Tools', assembly)
 
     def test_real_kmsg_is_sealed_after_devtmpfs_before_service_launch(self):
         source = INIT.read_text()
         boot = source[source.index('prepare_boot() {'):source.index('supervise() {')]
-        self.assertLess(boot.index('mount -t devtmpfs'), boot.index('chmod 0600 /dev/kmsg'))
-        self.assertLess(boot.index('chmod 0600 /dev/kmsg'), boot.index('check_kmsg /dev/kmsg'))
-        self.assertIn('chown 0:0 /dev/kmsg', boot)
-        self.assertIn('check_device /dev/kmsg 1:b', boot)
+        self.assertLess(boot.index('mount -t devtmpfs'), boot.index('    prepare_target_devices'))
+        node = (INIT.parent / 'node.sh').read_text().split('prepare_target_devices() {', 1)[1].split('\n}', 1)[0]
+        self.assertLess(node.index('chmod 0600 /dev/kmsg'), node.index('check_kmsg /dev/kmsg'))
+        self.assertIn('chown 0:0 /dev/kmsg', node)
+        self.assertIn('check_device /dev/kmsg 1:b', node)
 
     def test_dhcp_is_one_foreground_root_daemon_with_transient_hooks(self):
         source = INIT.read_text()

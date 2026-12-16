@@ -37,12 +37,12 @@ def extract_image(destination):
 class BuiltInventories(unittest.TestCase):
     def test_exact_inventories_and_no_supervisor_in_dhcp(self):
         for binary, applets in [
-            (INIT, "chmod chown env ip kill mkdir mkfifo mount pivot_root poweroff rmdir sh sleep stat tee umount unshare"),
+            (INIT, "chmod chown env hexdump insmod ip kill ln mkdir mkfifo mknod mount pivot_root poweroff rmdir sh sleep stat tee umount unlink unshare"),
             (DHCP, "cat chmod echo mkdir rm sh"),
         ]:
             result = subprocess.run([binary, "--list"], capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout.splitlines(), applets.split())
-        for applet in "env kill poweroff sleep stat tee mount umount ip unshare pivot_root switch_root cp rmdir mkfifo chown".split():
+        for applet in "env hexdump kill poweroff sleep stat tee mount umount ip unshare pivot_root switch_root cp rmdir mkfifo chown".split():
             result = subprocess.run([DHCP, applet, "--help"], capture_output=True, timeout=3)
             self.assertNotEqual(result.returncode, 0, applet)
 
@@ -55,8 +55,17 @@ class RoleRoots(unittest.TestCase):
             root = Path(directory) / "root"
             root.mkdir(mode=0o755)
             extract_image(root)
+            # This isolated role test starts after PID 1's setup. Represent the
+            # prepared engine directories and cgroup files inside the fixture
+            # root only. The separate lifecycle test mounts the actual volume.
+            for directory in ['run/engine-image', 'run/engine', 'dev/nodekit-gpu',
+                              'sys/fs/cgroup/nodekit/manager', 'sys/fs/cgroup/nodekit/engine']:
+                (root / directory).mkdir(parents=True, exist_ok=True)
+            for name in ['manager/cgroup.procs', 'engine/cgroup.procs', 'engine/cgroup.kill', 'engine/cgroup.events']:
+                (root / 'sys/fs/cgroup/nodekit' / name).touch()
+            for device in ['zero', 'random', 'urandom']:
+                (root / 'dev' / device).touch()
             # Keep all preparation/UID/capability/securebits/FD logic unchanged.
-            # Only the unavailable guest kernel device is replaced by private data.
             script = root / "init"
             source = script.read_text().replace(
                 "# No arguments: supervisor only.",
@@ -95,7 +104,8 @@ class RoleRoots(unittest.TestCase):
             inherited = None
             process = None
             try:
-                for src, dst in [(str(root), str(root)), ("/proc", str(root / "proc")), ("/dev/null", str(root / "dev/null"))]:
+                devices = [(f'/dev/{name}', str(root / 'dev' / name)) for name in ('null', 'zero', 'random', 'urandom')]
+                for src, dst in [(str(root), str(root)), ("/proc", str(root / "proc")), *devices]:
                     subprocess.run(["mount", "--bind", src, dst], check=True)
                     mounts.append(dst)
                 passed = ()
