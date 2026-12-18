@@ -272,7 +272,9 @@ impl CaSessions {
 #[serde(deny_unknown_fields)]
 struct CaEvidence {
     provider: String,
+    format: String,
     revision: String,
+    #[serde(deserialize_with = "wire::manifest::deserialize")]
     manifest: String,
     #[serde(with = "wire")]
     report: Vec<u8>,
@@ -292,6 +294,7 @@ pub fn parse_evidence(bytes: &[u8]) -> Result<(EvidenceBody, Metadata), Error> {
         serde_json::from_slice(bytes).map_err(|_| "invalid CA evidence JSON")?;
     let body = EvidenceBody {
         provider: value.provider,
+        format: value.format,
         revision: value.revision,
         manifest: value.manifest,
         report: value.report,
@@ -468,14 +471,19 @@ mod tests {
 
     #[test]
     fn ca_and_node_responses_are_not_interchangeable() {
-        let evidence = r#"{"provider":"gcp","revision":"00000000","manifest":"fixture","report":"AQ","auxiliary":""}"#;
+        let evidence = r#"{"provider":"gcp","format":"intel-tdx-v4","revision":"00000000","manifest":"Zml4dHVyZQ","report":"BAACAIEAAAA","auxiliary":""}"#;
         let prefix = evidence.strip_suffix('}').unwrap();
         let meta = serde_json::to_string(&Metadata::fresh(100).unwrap()).unwrap();
         let ca = format!(r#"{prefix},"session":{meta}}}"#);
-        assert!(parse_evidence(ca.as_bytes()).is_ok());
+        let (body, _) = parse_evidence(ca.as_bytes()).unwrap();
+        assert_eq!(body.manifest, "fixture");
+        assert!(body.is_gcp_tdx_v4());
         assert!(EvidenceBody::parse(ca.as_bytes()).is_err());
         for invalid in [
             evidence.to_owned(),
+            ca.replace("Zml4dHVyZQ", "schema = 3"),
+            ca.replace("intel-tdx-v4", "intel-tdx-v5"),
+            ca.replace(r#""format":"intel-tdx-v4","#, ""),
             format!(r#"{prefix},"session":{meta},"session":{meta}}}"#),
             format!(r#"{prefix},"session":{{"id":"AQ","expiresAt":5}}}}"#),
             format!(r#"{prefix},"session":{meta},"extra":true}}"#),

@@ -1,5 +1,9 @@
 //! Native appliance-userspace fixture only. Its ordinary-file TSM must never
 //! produce successful attestation. This is not a guest or hardware qualification.
+#[allow(dead_code)]
+#[path = "support/http.rs"]
+mod http;
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::{Request, StatusCode, body::Bytes};
 use nodekit::{certificate, https};
@@ -11,7 +15,9 @@ async fn ca_root_serves_profile_checked_tls_and_rejects_fixture_evidence() {
     let mut ca = https::Connection::connect_ca("127.0.0.1:443".parse().unwrap())
         .await
         .unwrap();
-    let response = ca
+    let mut management = http::management_connection().await.unwrap();
+    assert_eq!(ca.peer_certificate(), management.peer_certificate());
+    let response = management
         .request(
             Request::builder()
                 .uri("https://nodekit/node")
@@ -58,12 +64,13 @@ async fn ca_root_serves_profile_checked_tls_and_rejects_fixture_evidence() {
                 .body(())
                 .unwrap(),
             Bytes::new(),
-            0,
+            16384,
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.body().is_empty());
     println!(
-        "native CA role: profile-checked TLS/H2, loopback-only control, fixture attestation rejected; no CA approval"
+        "native CA role: profile-checked TLS/H2, separate possession-mTLS management in isolated fixture, fixture attestation rejected; no CA approval"
     );
 }

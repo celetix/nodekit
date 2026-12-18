@@ -41,8 +41,8 @@ async fn real_local_image_worker_rejects_historical_quote_replay_on_fresh_tls() 
             if idle {
                 for entry in std::fs::read_dir(records.path()).unwrap() {
                     let record = entry.unwrap().path();
-                    if record.join("prepare-local.log").exists() {
-                        for name in ["prepare-local.log", "verification.log"] {
+                    if record.join("measure.log").exists() {
+                        for name in ["measure.log", "verification.log"] {
                             eprintln!(
                                 "{}",
                                 std::fs::read_to_string(record.join(name)).unwrap_or_default()
@@ -123,7 +123,7 @@ pub fn fixture(root: &Path, mode: &str) -> Local {
     Local {
         image,
         source: root.into(),
-        cache: root.join("cache"),
+        cache: root.join("target/image/cache"),
         work: root.into(),
         slots: worker_slots(),
         collateral: tokio::sync::Mutex::new(()),
@@ -157,9 +157,7 @@ pub async fn assign(config: Local, address: SocketAddr) -> Mutex<Nodes> {
         )))
         .unwrap();
     assert_eq!(
-        nodes_response(request, Some("127.0.0.1:1234".parse().unwrap()), &state)
-            .await
-            .status(),
+        nodes_response(request, &state).await.status(),
         StatusCode::NO_CONTENT
     );
     state
@@ -212,8 +210,16 @@ async fn local_orchestration_rechallenges_the_same_tls_key_after_preparation() {
     let record = std::fs::read_dir(root.path())
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| path.is_dir())
+        .find(|path| path.join("verify.json").is_file())
         .unwrap();
+    assert_eq!(
+        std::fs::read(record.join("manifest.toml")).unwrap(),
+        b"fixture\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(record.join("measure.log")).unwrap(),
+        "measurement fixture log\n"
+    );
     let check: serde_json::Value =
         serde_json::from_slice(&std::fs::read(record.join("verify.json")).unwrap()).unwrap();
     assert_eq!(
@@ -235,8 +241,20 @@ async fn changed_manifest_and_failure_after_writing_result_are_not_success() {
             "failed-after-result",
             "local image job failed",
         ),
+        (
+            Reply::LocalEvidence,
+            "oversized-result",
+            "result exceeds limit",
+        ),
+        (Reply::LocalEvidence, "extra-json", "trailing characters"),
+        (Reply::LocalEvidence, "truncated", "EOF"),
         (Reply::LocalEvidence, "forged-verdict", "unknown field"),
         (Reply::LocalEvidence, "wrong-key", "prepared image identity"),
+        (
+            Reply::LocalEvidence,
+            "wrong-payload",
+            "GCP payload digest mismatch",
+        ),
         (
             Reply::LocalEvidence,
             "wrong-target",
@@ -293,6 +311,8 @@ async fn cancellation_and_excessive_logs_fail_closed() {
         .await;
         let root = tempfile::tempdir().unwrap();
         let config = fixture(root.path(), mode);
+        let slots = Arc::clone(&config.slots);
+        let capacity = slots.available_permits();
         let address = peer.address;
         let task = tokio::spawn(async move { check(&config, address).await });
         if mode == "wait" {
@@ -301,7 +321,19 @@ async fn cancellation_and_excessive_logs_fail_closed() {
             let pids: Vec<u32> = serde_json::from_slice(&std::fs::read(pids).unwrap()).unwrap();
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
-            wait(|| pids.iter().all(|pid| dead(*pid))).await;
+            wait(|| slots.available_permits() == capacity).await;
+            let late: Vec<u32> =
+                serde_json::from_slice(&std::fs::read(root.path().join("late-pids.json")).unwrap())
+                    .unwrap();
+            assert_eq!(late.len(), 2);
+            assert!(
+                late.iter()
+                    .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+            );
+            assert!(
+                pids.iter()
+                    .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+            );
         } else {
             assert!(
                 task.await

@@ -10,20 +10,19 @@ use std::{fs, path::PathBuf, time::Duration};
 
 #[tokio::test]
 #[ignore = "requires actual packaged CA role with an explicitly overlaid negative worker probe"]
-async fn packaged_ca_worker_hides_private_paths_and_refuses_probe_output()
--> Result<(), https::Error> {
+async fn packaged_ca_worker_drops_privileges_and_refuses_probe_output() -> Result<(), https::Error>
+{
     assert_eq!(std::env::var("NODEKIT_TEST_CA_WORKER_ROOT")?, "1");
     let jobs = PathBuf::from(std::env::var("NODEKIT_TEST_CA_WORKER_JOBS")?);
     let pid = std::env::var("NODEKIT_TEST_CA_PID")?.parse::<u32>()?;
     let output = PathBuf::from(std::env::var("NODEKIT_TEST_CA_WORKER_OUTPUT")?);
-    let _canary = tokio::net::TcpListener::bind("127.0.0.1:39091").await?;
     let mut peer = http::peer::Peer::open(
         "127.0.0.1:0".parse()?,
         http::peer::Reply::LocalReplay,
         "nodekit",
     )
     .await;
-    let mut connection = https::Connection::connect_ca("127.0.0.1:443".parse()?).await?;
+    let mut connection = http::management_connection().await?;
     let initial = connection
         .request(
             Request::builder().uri("https://nodekit/node").body(())?,
@@ -53,16 +52,10 @@ async fn packaged_ca_worker_hides_private_paths_and_refuses_probe_output()
             wait_for_probe(&jobs),
         ))
         .await???;
-    let escaped = escaped_processes()?;
+    let children = probe_processes()?;
     assert!(
-        !escaped.is_empty(),
-        "escaped session must be running before removal"
-    );
-    let parent_session = session(pid)?;
-    assert!(
-        escaped
-            .iter()
-            .any(|pid| session(*pid).is_ok_and(|id| id != parent_session))
+        children.len() >= 2,
+        "expected worker and group child before cancellation"
     );
     let cleared = connection
         .request(
@@ -82,7 +75,7 @@ async fn packaged_ca_worker_hides_private_paths_and_refuses_probe_output()
             if fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?
                 .trim()
                 .is_empty()
-                && escaped.iter().all(|pid| process_stopped(*pid))
+                && children.iter().all(|pid| process_stopped(*pid))
             {
                 return Ok::<(), https::Error>(());
             }
@@ -93,17 +86,15 @@ async fn packaged_ca_worker_hides_private_paths_and_refuses_probe_output()
     assert!(!record.join("prepared.json").exists());
     assert!(!record.join("binding.json").exists());
     assert!(peer.nonces.try_recv().is_ok());
-    fs::copy(
-        record.join("prepare-local.log"),
-        output.join("worker-probe.log"),
-    )?;
+    fs::copy(record.join("measure.log"), output.join("worker-probe.log"))?;
     fs::write(
         output.join("worker-probe.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "scope":"native-packaged-runtime-negative-probe-not-reconstruction-or-hardware",
-            "normal_sandbox_path":true,"fixture_image_program":true,
-            "escaped_session_stopped":true,"escaped_pids":escaped,
-            "private_paths_and_network_boundaries":true,"assignment_removed":true,
+            "direct_measurement":true,"fixture_image_program":true,
+            "private_pty":true,"ordinary_sandbox_build":true,
+            "process_group_stopped":true,"probe_pids":children,
+            "no_new_privileges":true,"assignment_removed":true,
             "supervisor_reaped":true,"prepared_result":false,"certificate_issued":false,
             "CA_approved":false,
         }))?,
@@ -123,12 +114,13 @@ async fn wait_for_probe(jobs: &std::path::Path) -> Result<PathBuf, https::Error>
             {
                 continue;
             }
-            if fs::read_to_string(entry.path().join("prepare-local.log")).is_ok_and(|log| {
-                log.lines()
-                    .any(|line| line.starts_with("QUALIFICATION_WORKER_BOUNDARIES_OK "))
-                    && log
-                        .lines()
-                        .any(|line| line == "QUALIFICATION_ESCAPED_SESSION_READY")
+            if fs::read_to_string(entry.path().join("measure.log")).is_ok_and(|log| {
+                log.lines().any(|line| {
+                    line.starts_with("QUALIFICATION_WORKER_BOUNDARIES_OK ")
+                        && line.ends_with(" pty=1 sandbox_build=1")
+                }) && log
+                    .lines()
+                    .any(|line| line == "QUALIFICATION_GROUP_CHILD_READY")
             }) {
                 return Ok(entry.path());
             }
@@ -137,17 +129,7 @@ async fn wait_for_probe(jobs: &std::path::Path) -> Result<PathBuf, https::Error>
     }
 }
 
-fn session(pid: u32) -> Result<u32, https::Error> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let (_, fields) = stat.rsplit_once(") ").ok_or("missing process fields")?;
-    Ok(fields
-        .split_whitespace()
-        .nth(3)
-        .ok_or("missing session ID")?
-        .parse()?)
-}
-
-fn escaped_processes() -> std::io::Result<Vec<u32>> {
+fn probe_processes() -> std::io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
@@ -155,7 +137,8 @@ fn escaped_processes() -> std::io::Result<Vec<u32>> {
             continue;
         };
         if fs::read(entry.path().join("cmdline")).is_ok_and(|bytes| {
-            String::from_utf8_lossy(&bytes).contains("nodekit-escaped-worker-qualification")
+            String::from_utf8_lossy(&bytes).contains("image-verification-")
+                && bytes.split(|b| *b == 0).any(|v| v == b"measure")
         }) {
             pids.push(pid);
         }

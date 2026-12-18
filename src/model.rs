@@ -2,6 +2,15 @@
 //! The caller must obtain the expected inventory from the pinned source, not
 //! from an untrusted delivery request. This module does not authenticate a host.
 // Library protocol fixtures run the same private modules as the Node binary.
+#[cfg(all(test, target_os = "linux", feature = "fs-verity"))]
+pub mod hub;
+#[cfg(all(test, target_os = "linux", feature = "fs-verity"))]
+pub mod store;
+
+#[cfg(all(test, target_os = "linux", feature = "fs-verity"))]
+#[path = "../tests/image/engine_role_probe.rs"]
+mod engine_role_probe;
+
 use crate::https::Error;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};

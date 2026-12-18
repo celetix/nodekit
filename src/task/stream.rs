@@ -1,6 +1,8 @@
 //! Pull one complete engine SSE event at a time. A transport EOF cannot create `[DONE]`.
+mod protection;
 use super::{ActiveTask, OUTPUT_LIMIT, Value, io};
 use hyper::body::{Body, Bytes, Frame};
+use protection::Sealing;
 use std::{
     future::Future,
     pin::Pin,
@@ -27,6 +29,8 @@ pub(super) struct Events {
     model: String,
     id: Option<String>,
     phase: Phase,
+    protection: Option<Sealing>,
+    failed: bool,
     _guard: ActiveTask,
 }
 
@@ -47,8 +51,21 @@ impl Events {
             model,
             id: None,
             phase: Phase::Deltas { include_usage },
+            protection: None,
+            failed: false,
             _guard: guard,
         }
+    }
+
+    pub(super) fn protect(
+        mut self,
+        binding: &super::Acquired,
+        context: &crate::session::output::model::Record,
+    ) -> Self {
+        let end = self.deadline.deadline().min(binding.deadline());
+        self.deadline = Box::pin(sleep_until(end));
+        self.protection = Some(Sealing::new(&self.model, binding, context));
+        self
     }
 
     // Framing, JSON and terminal validation precede release of this event. Keep
@@ -136,15 +153,57 @@ impl Body for Events {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        if self.phase == Phase::Done {
+        if self.failed {
             return Poll::Ready(None);
         }
+        let next = self.poll_event(cx);
+        if matches!(&next, Poll::Ready(Some(Err(_)))) {
+            self.failed = true;
+        }
+        next
+    }
+}
+
+impl Events {
+    fn poll_event(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         loop {
+            if self.phase == Phase::Done && self.protection.is_none() {
+                return Poll::Ready(None);
+            }
+            if let Some(s) = &self.protection
+                && !s.live()
+            {
+                return Poll::Ready(Some(Err(invalid())));
+            }
             if self.deadline.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Some(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "engine stream deadline",
                 ))));
+            }
+            if let Some(s) = &mut self.protection {
+                if let Some(bytes) = s.pop() {
+                    return Poll::Ready(Some(Ok(Frame::data(bytes))));
+                }
+                if s.finished() {
+                    return Poll::Ready(None);
+                }
+            }
+            if self.phase == Phase::Done {
+                if !self.chunk.is_empty() {
+                    return Poll::Ready(Some(Err(invalid())));
+                }
+                match ready!(Pin::new(&mut self.upstream).poll_frame(cx)) {
+                    None => {
+                        self.protection.as_mut().expect("protected end").finish()?;
+                        continue;
+                    }
+                    Some(Ok(f)) if f.data_ref().is_some_and(Bytes::is_empty) => continue,
+                    _ => return Poll::Ready(Some(Err(invalid()))),
+                }
             }
             while !self.chunk.is_empty() {
                 let n = self
@@ -159,11 +218,19 @@ impl Body for Events {
                 self.pending.extend_from_slice(&piece);
                 if self.pending.ends_with(b"\n\n") || self.pending.ends_with(b"\n\r\n") {
                     let event = std::mem::take(&mut self.pending);
-                    return Poll::Ready(Some(
-                        self.validate(&event)
-                            .map(|()| Frame::data(Bytes::from(event))),
-                    ));
+                    self.validate(&event)?;
+                    if let Some(s) = &mut self.protection {
+                        s.accept(&event)?;
+                        break;
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from(event)))));
                 }
+            }
+            if !self.chunk.is_empty()
+                || self.phase == Phase::Done
+                || self.protection.as_ref().is_some_and(Sealing::pending)
+            {
+                continue;
             }
             match ready!(Pin::new(&mut self.upstream).poll_frame(cx)) {
                 Some(Ok(frame)) => {

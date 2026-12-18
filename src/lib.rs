@@ -15,10 +15,15 @@ use rcgen::KeyPair;
 pub mod attestation;
 pub mod binding;
 pub mod certificate;
+pub mod endpoint;
+#[cfg(all(test, target_os = "linux", feature = "fs-verity"))]
+pub mod engine;
 pub mod https;
 pub mod model;
 pub mod providers;
 pub mod session;
+#[cfg(all(test, target_os = "linux", feature = "fs-verity"))]
+pub mod state;
 mod task;
 pub mod verification;
 mod wire;
@@ -27,51 +32,96 @@ pub mod worker;
 
 /// Exact manifest bytes captured and staged by the image runtime producer.
 pub const MANIFEST: &[u8] = include_bytes!("../manifest.toml");
-/// Build-selected provider, not runtime environment or evidence-derived identity.
-pub const PROVIDER: &str = env!("NODEKIT_PROVIDER");
-/// Nodekit repository revision; the image builder currently supplies a test placeholder.
-pub const REVISION: &str = env!("NODEKIT_REVISION");
+
+/// Immutable labels supplied by the serving binary, never by an HTTP peer.
+pub struct Build {
+    pub provider: &'static str,
+    pub revision: &'static str,
+}
+
+#[cfg(test)]
+const BUILD: Build = Build {
+    provider: "native",
+    revision: "00000000",
+};
 
 /// Canonical platform-issued Node ID accepted by both CA assignment endpoints.
 #[must_use]
 pub fn valid_node_id(id: &str) -> bool {
+    valid_id(id, 10)
+}
+
+#[must_use]
+pub fn valid_id(id: &str, length: usize) -> bool {
     const LETTERS: &[u8] = b"abcdefghjkmnpqrstvwxyz";
     let b = id.as_bytes();
-    b.len() == 10
-        && LETTERS.contains(&b[0])
+    b.len() == length
+        && b.first().is_some_and(|c| LETTERS.contains(c))
         && b[1..]
             .iter()
             .all(|c| LETTERS.contains(c) || (b'2'..=b'9').contains(c))
 }
 
-/// Run the node endpoint with owned process resources.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires the isolated joined SDK fixture and its private engine socket"]
+fn joined_socket_node() {
+    use ::attestation::Attester as _;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let endpoint = endpoint::Endpoint::socket("visible".into(), endpoint::SOCKET.as_ref()).unwrap();
+    serve_node(
+        key,
+        Attester::open().unwrap(),
+        &BUILD,
+        endpoint::Serving::fixture(endpoint),
+        std::future::pending(),
+        |_, _| async { https::empty(StatusCode::NOT_FOUND) },
+    )
+    .unwrap();
+}
+
+/// Serve the Node protocol with the binary's required execution and state handlers.
+/// The driver starts only after the HTTPS listener has successfully bound.
 ///
 /// # Errors
-/// Returns TLS, runtime or listener initialization failures.
-pub fn run(
+/// Returns certificate, TLS, runtime or listener initialization failures.
+pub fn serve_node<Fut>(
     key: KeyPair,
     attester: Attester,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    build: &'static Build,
+    serving: endpoint::Serving,
+    driver: impl Future<Output = ()> + Send + 'static,
+    management: impl Fn(Request<Incoming>, Arc<https::Certificates>) -> Fut + Send + Sync + 'static,
+) -> Result<(), https::Error>
+where
+    Fut: Future<Output = Response<Full<Bytes>>> + Send + 'static,
+{
+    let tasks = task::Tasks::with_engine(serving);
     let bootstrap = certificate::Certificate::create_self_signed(&key, false)?;
     let certificates = Arc::new(https::Certificates::new(&key, bootstrap)?);
     let bindings = Arc::new(binding::Bindings::default());
-    let tasks = task::Tasks::load()?;
     https::run_with_certificates(
         key,
         Arc::clone(&certificates),
         https::ClientAuth::Possession,
         move |key| {
-            let state = Arc::new((key, attester, certificates, bindings, tasks));
+            tokio::spawn(driver);
+            let state = Arc::new((key, attester, certificates, bindings, tasks, management));
             move |request| {
                 let state = Arc::clone(&state);
                 async move {
+                    if request.uri().path() == "/state" {
+                        return (state.5)(request, Arc::clone(&state.2))
+                            .await
+                            .map(task::full);
+                    }
                     if request.uri().path() == "/task" {
                         return state.4.handle(request, &state.2, &state.3).await;
                     }
                     let response = match request.uri().path() {
                         "/bind" => state.3.handle(request, &state.2).await,
-                        "/cert" => certificate_response(request, &state.2, state.4.model()).await,
-                        _ => handle(request, &state.0, &state.1).await,
+                        "/cert" => certificate_response(request, &state.2).await,
+                        _ => handle(request, &state.0, &state.1, build).await,
                     };
                     response.map(task::full)
                 }
@@ -87,12 +137,13 @@ pub async fn handle_node(
     request: Request<Incoming>,
     key: &KeyPair,
     attester: &Attester,
+    build: &Build,
     certificates: &https::Certificates,
 ) -> Response<Full<Bytes>> {
     if request.uri().path() == "/cert" {
-        return certificate_response(request, certificates, None).await;
+        return certificate_response(request, certificates).await;
     }
-    handle(request, key, attester).await
+    handle(request, key, attester, build).await
 }
 
 #[derive(serde::Deserialize)]
@@ -107,7 +158,6 @@ struct CertificateBody {
 async fn certificate_response(
     request: Request<Incoming>,
     store: &https::Certificates,
-    model: Option<&str>,
 ) -> Response<Full<Bytes>> {
     const LIMIT: usize = 24 * 1024;
 
@@ -115,22 +165,7 @@ async fn certificate_response(
         return https::empty(StatusCode::BAD_REQUEST);
     }
     if request.method() == Method::HEAD && request.uri().path() == "/cert" {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        let mut response = https::empty(StatusCode::NO_CONTENT);
-        if let Some(model) = model
-            && request
-                .extensions()
-                .get::<Arc<https::TlsContext>>()
-                .and_then(|c| c.current_issued(store))
-                .is_some()
-        {
-            response.headers_mut().insert(
-                "nodekit-generate-model",
-                header::HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(model))
-                    .expect("base64url header"),
-            );
-        }
-        return response;
+        return https::empty(StatusCode::NO_CONTENT);
     }
     if request.method() != Method::POST {
         let mut response = https::empty(StatusCode::METHOD_NOT_ALLOWED);
@@ -202,8 +237,9 @@ pub async fn handle(
     request: Request<Incoming>,
     key: &KeyPair,
     attester: &Attester,
+    build: &Build,
 ) -> Response<Full<Bytes>> {
-    handle_evidence(request, key, attester, || Ok(None)).await
+    handle_evidence(request, key, attester, build, || Ok(None)).await
 }
 
 /// CA-only response extension. Issue metadata only after valid native evidence;
@@ -212,10 +248,11 @@ pub async fn handle_ca(
     mut request: Request<Incoming>,
     key: &KeyPair,
     attester: &Attester,
+    build: &Build,
     sessions: &Arc<session::CaSessions>,
 ) -> Response<Full<Bytes>> {
     if request.method() != Method::POST || request.uri().path() != "/attestation" {
-        return handle(request, key, attester).await;
+        return handle(request, key, attester, build).await;
     }
     let Some(fingerprint) = session::KeyFingerprint::from_headers(request.headers()) else {
         let mut response = https::empty(StatusCode::UNAUTHORIZED);
@@ -230,7 +267,7 @@ pub async fn handle_ca(
         .extensions()
         .get::<Arc<session::SessionExporter>>()
         .cloned();
-    handle_evidence(request, key, attester, || {
+    handle_evidence(request, key, attester, build, || {
         let exporter = exporter
             .as_deref()
             .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -243,10 +280,11 @@ async fn handle_evidence(
     request: Request<Incoming>,
     key: &KeyPair,
     attester: &Attester,
+    build: &Build,
     issue: impl FnOnce() -> Result<Option<session::Metadata>, StatusCode>,
 ) -> Response<Full<Bytes>> {
     match (request.method(), request.uri().path()) {
-        (&Method::POST, "/attestation") => attest(request, key, attester, issue).await,
+        (&Method::POST, "/attestation") => attest(request, key, attester, build, issue).await,
         (_, "/attestation") => {
             let mut response = https::empty(StatusCode::METHOD_NOT_ALLOWED);
             response
@@ -271,7 +309,9 @@ const RESPONSE_LIMIT: usize = 768 * 1024;
 #[derive(serde::Serialize)]
 struct AttestationView {
     provider: &'static str,
+    format: &'static str,
     revision: &'static str,
+    #[serde(serialize_with = "wire::manifest::serialize")]
     manifest: &'static str,
     #[serde(serialize_with = "wire::serialize")]
     report: Vec<u8>,
@@ -282,11 +322,9 @@ struct AttestationView {
 }
 
 impl AttestationView {
-    fn new(evidence: Evidence) -> Option<Self> {
-        if PROVIDER.is_empty()
-            || PROVIDER.len() > 64
-            || REVISION.is_empty()
-            || REVISION.len() > 40
+    fn new(evidence: Evidence, build: &Build) -> Option<Self> {
+        if !(1..=64).contains(&build.provider.len())
+            || !(1..=40).contains(&build.revision.len())
             || evidence.report.is_empty()
             || evidence.report.len() > 16 * 1024
             || evidence.auxiliary.len() > 64 * 1024
@@ -296,8 +334,9 @@ impl AttestationView {
         // Attester owns native parsing. These are build candidates, not a
         // format selector or authenticated approval of this process/image.
         Some(Self {
-            provider: PROVIDER,
-            revision: REVISION,
+            provider: build.provider,
+            format: verification::evidence_format(&evidence.report)?,
+            revision: build.revision,
             manifest: manifest_text(MANIFEST)?,
             report: evidence.report,
             auxiliary: evidence.auxiliary,
@@ -316,14 +355,15 @@ fn manifest_text(bytes: &[u8]) -> Option<&str> {
 
 #[cfg(test)]
 fn attestation_response(evidence: Evidence) -> Response<Full<Bytes>> {
-    evidence_response(evidence, || Ok(None))
+    evidence_response(evidence, &BUILD, || Ok(None))
 }
 
 fn evidence_response(
     evidence: Evidence,
+    build: &Build,
     issue: impl FnOnce() -> Result<Option<session::Metadata>, StatusCode>,
 ) -> Response<Full<Bytes>> {
-    let Some(mut view) = AttestationView::new(evidence) else {
+    let Some(mut view) = AttestationView::new(evidence, build) else {
         return https::empty(StatusCode::INTERNAL_SERVER_ERROR);
     };
     view.session = match issue() {
@@ -347,6 +387,7 @@ async fn attest(
     request: Request<Incoming>,
     key: &KeyPair,
     attester: &Attester,
+    build: &Build,
     issue: impl FnOnce() -> Result<Option<session::Metadata>, StatusCode>,
 ) -> Response<Full<Bytes>> {
     const BODY_LIMIT: usize = 512;
@@ -395,7 +436,7 @@ async fn attest(
         return https::empty(StatusCode::SERVICE_UNAVAILABLE);
     };
 
-    evidence_response(evidence, issue)
+    evidence_response(evidence, build, issue)
 }
 
 #[cfg(test)]
@@ -456,8 +497,14 @@ mod tests {
         let mut snp_v4 = SNP_V3.to_vec();
         snp_v4[..4].copy_from_slice(&4u32.to_le_bytes());
         // Serialization fixtures only: provider approval/native verification
-        // remain separate. The HTTP envelope does not infer a platform.
-        for report in [TDX_V4, TDX_V5, SNP_V3, snp_v4.as_slice(), SNP_V5] {
+        // remain separate from native format labeling.
+        for (report, format) in [
+            (TDX_V4, "intel-tdx-v4"),
+            (TDX_V5, "intel-tdx-v5"),
+            (SNP_V3, "amd-sev-snp-v3"),
+            (snp_v4.as_slice(), "amd-sev-snp-v4"),
+            (SNP_V5, "amd-sev-snp-v5"),
+        ] {
             let evidence = Evidence {
                 report: report.to_vec(),
                 // Preserve auxiliary bytes without interpreting or trusting them.
@@ -469,18 +516,20 @@ mod tests {
             let body = response.into_body().collect().await.unwrap().to_bytes();
             assert!(body.len() <= RESPONSE_LIMIT);
             let actual: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(actual["manifest"].as_str().unwrap().as_bytes(), MANIFEST);
+            assert_eq!(actual["format"], format);
             assert_eq!(
                 actual,
                 serde_json::json!({
-                    "provider": PROVIDER,
-                    "revision": REVISION,
-                    "manifest": std::str::from_utf8(MANIFEST).unwrap(),
+                    "provider": BUILD.provider,
+                    "revision": BUILD.revision,
+                    "format": format,
+                    "manifest": URL_SAFE_NO_PAD.encode(MANIFEST),
                     "report": URL_SAFE_NO_PAD.encode(&evidence.report),
                     "auxiliary": URL_SAFE_NO_PAD.encode(&evidence.auxiliary),
                 }),
             );
             let decoded = verification::EvidenceBody::parse(&body).unwrap();
+            assert_eq!(decoded.manifest.as_bytes(), MANIFEST);
             assert_eq!(decoded.report, evidence.report);
             assert_eq!(decoded.auxiliary, evidence.auxiliary);
         }
@@ -495,18 +544,49 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 5);
+        assert_eq!(value.as_object().unwrap().len(), 6);
         assert_eq!(value["auxiliary"], "");
         assert_eq!(value["report"], URL_SAFE_NO_PAD.encode(TDX_V4));
+    }
+
+    #[tokio::test]
+    async fn ca_response_round_trips_the_same_evidence_with_a_required_session() {
+        let meta = session::Metadata::fresh(100).unwrap();
+        let id = meta.id;
+        let response = evidence_response(
+            Evidence {
+                report: TDX_V4.to_vec(),
+                auxiliary: Vec::new(),
+            },
+            &BUILD,
+            || Ok(Some(meta)),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(verification::EvidenceBody::parse(&bytes).is_err());
+        let (body, session) = session::parse_evidence(&bytes).unwrap();
+        assert_eq!(session.id, id);
+        assert_eq!(body.format, "intel-tdx-v4");
+        assert_eq!(body.manifest.as_bytes(), MANIFEST);
+        assert_eq!(body.report, TDX_V4);
     }
 
     #[test]
     fn manifest_round_trip_preserves_utf8_escaping_and_line_endings() {
         let bytes = "# 원문\r\nname = \"a\\\\b\"\r\n# tab:\t\n".as_bytes();
         let text = manifest_text(bytes).unwrap();
-        let encoded = serde_json::to_vec(text).unwrap();
-        let decoded: String = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded.as_bytes(), bytes);
+        let mut view = AttestationView::new(
+            Evidence {
+                report: TDX_V4.to_vec(),
+                auxiliary: vec![],
+            },
+            &BUILD,
+        )
+        .unwrap();
+        view.manifest = text;
+        let encoded = serde_json::to_vec(&view).unwrap();
+        let decoded = verification::EvidenceBody::parse(&encoded).unwrap();
+        assert_eq!(decoded.manifest.as_bytes(), bytes);
         assert!(manifest_text(&[]).is_none());
         assert!(manifest_text(&[0xff]).is_none());
         assert!(manifest_text(&vec![b'a'; MANIFEST_LIMIT]).is_some());
@@ -520,7 +600,8 @@ mod tests {
         let value = serde_json::json!({
             "provider": "\u{0001}".repeat(64),
             "revision": "\u{0001}".repeat(40),
-            "manifest": manifest_text(manifest.as_bytes()).unwrap(),
+            "format": "intel-tdx-v4",
+            "manifest": URL_SAFE_NO_PAD.encode(manifest.as_bytes()),
             "report": URL_SAFE_NO_PAD.encode(vec![255u8; 16 * 1024]),
             "auxiliary": URL_SAFE_NO_PAD.encode(vec![255u8; 64 * 1024]),
         });
@@ -534,14 +615,16 @@ mod tests {
                 report: vec![],
                 auxiliary: vec![],
             },
+            &BUILD,
             || panic!("issued before evidence validation"),
         );
         assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let full = evidence_response(
             Evidence {
-                report: vec![1],
+                report: TDX_V4.to_vec(),
                 auxiliary: vec![],
             },
+            &BUILD,
             || Err(StatusCode::SERVICE_UNAVAILABLE),
         );
         assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -550,6 +633,10 @@ mod tests {
     #[tokio::test]
     async fn oversized_or_empty_evidence_is_not_serialized() {
         for evidence in [
+            Evidence {
+                report: vec![1],
+                auxiliary: vec![],
+            },
             Evidence {
                 report: Vec::new(),
                 auxiliary: Vec::new(),

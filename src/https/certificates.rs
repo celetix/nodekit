@@ -259,7 +259,8 @@ impl TlsContext {
 
     // The selected server leaf, not the identity or authority of the caller.
     // Never treat a bootstrap or superseded leaf as an issued channel.
-    pub(crate) fn current_issued(&self, store: &Certificates) -> Option<&Certificate> {
+    #[must_use]
+    pub fn current_issued(&self, store: &Certificates) -> Option<&Certificate> {
         let leaf = self.selected.as_deref()?;
         (!self.bootstrap && !leaf.is_ca() && leaf.der() == store.select(leaf.name())?.der())
             .then_some(leaf)

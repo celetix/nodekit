@@ -111,7 +111,7 @@ async fn attest(
                 1024,
             )
             .await?;
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
     }
     let mut previous_report = None;
     let mut previous_data = None;

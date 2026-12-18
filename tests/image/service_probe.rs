@@ -28,7 +28,7 @@ fn main() {
     let role = if nodekit { "nodekit" } else { "ntpd" };
     let uid = if nodekit { 10001 } else { 10002 };
     let caps = if nodekit {
-        "0000000000000400"
+        "00000000002015c0"
     } else {
         "0000000002000000"
     };
@@ -72,15 +72,11 @@ fn main() {
     .collect::<BTreeMap<_, _>>();
     assert_eq!(env::vars().collect::<BTreeMap<_, _>>(), expected);
     for path in [
-        "/init",
-        "/bin",
         "/sbin",
         "/lib",
         "/lib64",
-        "/usr/bin/setpriv",
         "/usr/libexec",
         "/run/log",
-        "/sys",
         "/dev/console",
         "/dev/kmsg",
         "/oldroot",
@@ -89,8 +85,8 @@ fn main() {
         assert!(!Path::new(path).exists(), "unexpected service path: {path}");
     }
     assert!(!Path::new(if nodekit { "/run/ntpd" } else { "/run/nodekit" }).exists());
-    // pivot_root is combined with dropped SYS_CHROOT/SYS_ADMIN, private mounts,
-    // closed outside-directory FDs, and protected access to PID 1's root.
+    // Only the manager receives the private launch tools. The workflow below
+    // verifies that retained manager capabilities do not include SYS_PTRACE.
     assert!(fs::read_dir("/proc/1/root").is_err());
     assert!(fs::read_dir("/proc/1/cwd").is_err());
     let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
@@ -112,7 +108,24 @@ fn main() {
             assert!(mounts[path].contains(&flag), "{path}: {flag}");
         }
     }
+    for path in [
+        "/init",
+        "/bin/busybox-init",
+        "/usr/bin/setpriv",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/run/engine-image",
+    ] {
+        assert_eq!(Path::new(path).exists(), nodekit, "{path}");
+    }
     if nodekit {
+        for path in [
+            "/init",
+            "/usr/bin/setpriv",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/run/engine-image",
+        ] {
+            assert!(mounts[path].contains(&"ro"), "{path}");
+        }
         let slot = fs::metadata("/attestation").unwrap();
         assert_eq!(
             (slot.uid(), slot.gid(), slot.mode() & 0o7777),
@@ -141,7 +154,15 @@ fn main() {
         assert!(fs::write("/attestation/new-slot", b"denied").is_err());
         assert_eq!(fs::read("/attestation/provider").unwrap(), b"tdx_guest\n");
     } else {
-        assert!(!Path::new("/attestation").exists());
+        for path in [
+            "/attestation",
+            "/sys",
+            "/bin",
+            "/run/engine",
+            "/run/engine-cgroup",
+        ] {
+            assert!(!Path::new(path).exists(), "{path}");
+        }
     }
     for path in [work.as_str(), "/tmp"] {
         for flag in ["rw", "nosuid", "nodev", "noexec"] {

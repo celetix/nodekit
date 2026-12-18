@@ -37,9 +37,7 @@ async fn removal_and_replacement_cancel_builds_without_blocking_http_or_publishi
         .body(Full::new(Bytes::new()))
         .unwrap();
     assert_eq!(
-        nodes_response(request, Some("127.0.0.1:1".parse().unwrap()), &state)
-            .await
-            .status(),
+        nodes_response(request, &state).await.status(),
         StatusCode::OK
     );
     assert!(started.elapsed() < Duration::from_millis(250));
@@ -143,7 +141,7 @@ async fn rejected_candidate_is_discarded_and_a_restart_gets_two_new_challenges()
     wait(|| slot.lock().unwrap().is_none()).await;
 }
 
-fn sandbox_config(root: &Path, port: u16, waiting: bool) -> Local {
+fn measurement_config(root: &Path, waiting: bool) -> Local {
     let source = root.join("source");
     let cache = source.join("target/image/cache");
     let work = source.join("target/image/jobs");
@@ -151,25 +149,18 @@ fn sandbox_config(root: &Path, port: u16, waiting: bool) -> Local {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    for name in ["src", "crates", "image", ".git"] {
-        std::fs::create_dir(source.join(name)).unwrap();
-    }
-    for name in ["Cargo.toml", "Cargo.lock", "manifest.toml"] {
-        std::fs::write(source.join(name), "").unwrap();
-    }
-    std::fs::write(source.join(".env"), "host secret canary").unwrap();
-    std::fs::create_dir(source.join("target/image/collateral")).unwrap();
-    std::fs::write(
-        source.join("target/image/collateral/canary"),
-        "CA-only state canary",
-    )
-    .unwrap();
+    std::fs::create_dir(source.join("src")).unwrap();
+    std::fs::write(source.join("manifest.toml"), nodekit::MANIFEST).unwrap();
     let canary = root.join("host-private");
     std::fs::write(&canary, "host secret canary").unwrap();
-    let gateway = std::env::var("NODEKIT_TEST_GATEWAY").unwrap();
-    std::fs::write(source.join("src/probe.json"), serde_json::to_vec(&serde_json::json!({
-        "canary":canary, "parent":std::process::id(), "gateway":gateway, "port":port, "wait":waiting,
-    })).unwrap()).unwrap();
+    std::fs::write(
+        source.join("src/probe.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "canary":canary, "wait":waiting,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let image = root.join("image");
     std::fs::write(&image, include_str!("sandbox_fixture.py")).unwrap();
     std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -185,11 +176,10 @@ fn sandbox_config(root: &Path, port: u16, waiting: bool) -> Local {
 }
 
 #[tokio::test]
-#[ignore = "requires real namespace helpers and native host networking; fake result only"]
-async fn namespace_supervisor_preserves_failure_after_result_publication() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+#[ignore = "requires an unprivileged native host and Nix discovery; fake result only"]
+async fn direct_measurement_preserves_failure_after_result_publication() {
     let root = tempfile::tempdir().unwrap();
-    let config = sandbox_config(root.path(), listener.local_addr().unwrap().port(), false);
+    let config = measurement_config(root.path(), false);
     let path = config.source.join("src/probe.json");
     let mut probe: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -225,7 +215,8 @@ async fn namespace_supervisor_preserves_failure_after_result_publication() {
     assert!(peer.nonces.try_recv().is_err());
     for entry in std::fs::read_dir(&work).unwrap() {
         let record = entry.unwrap().path();
-        assert!(record.join("prepared.json").exists());
+        assert!(record.join("manifest.toml").exists());
+        assert!(!record.join("prepared.json").exists());
         assert!(!record.join("verify.json").exists());
         assert!(!record.join("binding.json").exists());
     }
@@ -248,12 +239,11 @@ fn processes_with(path: &Path) -> Vec<u32> {
 }
 
 #[tokio::test]
-#[ignore = "requires provisioned bubblewrap/pasta, /nix and native host networking; no hardware attestation"]
-async fn real_namespaces_hide_host_files_memory_loopback_and_kill_session_escape() {
+#[ignore = "requires an unprivileged native host with a preloaded pinned Nix store"]
+async fn direct_launcher_drops_capabilities_and_nix_isolates_the_derivation() {
     for waiting in [false, true] {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let root = tempfile::tempdir().unwrap();
-        let config = sandbox_config(root.path(), listener.local_addr().unwrap().port(), waiting);
+        let config = measurement_config(root.path(), waiting);
         let work = config.work.clone();
         let image = config.image.clone();
         let peer = Peer::open(
@@ -263,14 +253,14 @@ async fn real_namespaces_hide_host_files_memory_loopback_and_kill_session_escape
         )
         .await;
         let state = assign(config, peer.address).await;
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 let ready = std::fs::read_dir(&work).unwrap().any(|entry| {
                     entry
                         .unwrap()
                         .path()
                         .join(if waiting {
-                            "escaped-session"
+                            "group-child"
                         } else {
                             "isolation.json"
                         })
@@ -285,7 +275,7 @@ async fn real_namespaces_hide_host_files_memory_loopback_and_kill_session_escape
         .await
         .unwrap_or_else(|error| {
             for entry in std::fs::read_dir(&work).unwrap() {
-                for action in ["prepare-local.log", "verification.log"] {
+                for action in ["measure.log", "verification.log"] {
                     eprintln!(
                         "{}",
                         std::fs::read_to_string(entry.as_ref().unwrap().path().join(action))
@@ -299,12 +289,45 @@ async fn real_namespaces_hide_host_files_memory_loopback_and_kill_session_escape
         if waiting {
             assert!(pids.len() >= 2);
         }
+        let builder = if waiting {
+            let job = std::fs::read_dir(&work)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name();
+            let marker =
+                std::path::PathBuf::from(format!("nodekit-cancel-{}", job.to_str().unwrap()));
+            let pid = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Some(pid) = processes_with(&marker).into_iter().find(|pid| {
+                        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| {
+                            cmd.split(|&b| b == 0).next()
+                                == Some(marker.as_os_str().as_encoded_bytes())
+                        })
+                    }) {
+                        break pid;
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("actual sandboxed derivation did not start");
+            Some(pid)
+        } else {
+            None
+        };
         let slot = Arc::clone(&state.lock().unwrap().entries[TEST_NODE_ID].candidate);
         if !waiting {
             assert!(slot.lock().unwrap().as_ref().unwrap().binding.is_none());
         }
         drop(state);
-        wait(|| pids.iter().all(|pid| dead(*pid)) && slot.lock().unwrap().is_none()).await;
+        wait(|| {
+            pids.iter().all(|pid| dead(*pid))
+                && slot.lock().unwrap().is_none()
+                && builder.is_none_or(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+        })
+        .await;
         for record in std::fs::read_dir(&work).unwrap() {
             let proof: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(record.unwrap().path().join("isolation.json")).unwrap(),
@@ -312,7 +335,7 @@ async fn real_namespaces_hide_host_files_memory_loopback_and_kill_session_escape
             .unwrap();
             assert_eq!(
                 proof,
-                serde_json::json!({"filesystem":true,"processes":true,"network":true,"dns":true})
+                serde_json::json!({"derivation":true,"launcher":true})
             );
         }
     }

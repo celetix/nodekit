@@ -1,12 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     process::ExitCode,
     sync::{Arc, Mutex},
     time::Duration,
 };
-
-use nodekit::worker::discovery as nix_discovery;
 
 use attestation::{
     Attester as _, Verifier as _,
@@ -31,6 +29,7 @@ use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
+    net::TcpListener,
     sync::Semaphore,
     task::JoinHandle,
     time::{Instant, sleep},
@@ -39,14 +38,13 @@ use tokio::{
 const BODY_LIMIT: usize = 256 * 1024;
 const NODE_LIMIT: usize = 1024;
 
+const BUILD: nodekit::Build = nodekit::Build {
+    provider: env!("NODEKIT_PROVIDER"),
+    revision: env!("NODEKIT_REVISION"),
+};
+
 fn main() -> ExitCode {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--worker-bwrap")
-    {
-        return worker_bwrap();
-    }
-    std::hint::black_box((nodekit::MANIFEST, nodekit::PROVIDER, nodekit::REVISION));
+    std::hint::black_box((nodekit::MANIFEST, &BUILD));
 
     match (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // No separate verification command/configuration or issuance switch.
@@ -65,45 +63,54 @@ fn main() -> ExitCode {
     }
 }
 
-// Trusted bootstrap trampoline, before any key/attester/runtime is created.
-// NNP remains set. Clearing ambient capabilities makes non-root bwrap's exec
-// unprivileged; bwrap rejects inherited permitted capabilities. This executable
-// is projected only into the trusted bootstrap view, never the image worker.
-fn worker_bwrap() -> ExitCode {
-    eprintln!(
-        "ca: worker launcher failed: {}",
-        nodekit::worker::trampoline()
-    );
-    ExitCode::FAILURE
-}
-
-fn run(
+#[tokio::main(flavor = "current_thread")]
+async fn run(
     key: KeyPair,
     attester: Attester,
     verification: Option<Arc<Local>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let certificate = Certificate::create_self_signed(&key, true)?;
-    let certificates = Arc::new(https::Certificates::new(&key, certificate.clone())?);
-    https::run_with_certificates(
+    let certificates = Arc::new(https::Certificates::new(&key, certificate)?);
+    let signer = Arc::new(Signer {
         key,
+        certificates: Arc::clone(&certificates),
+    });
+    let mut nodes = Nodes::with_verification(&signer.key, verification);
+    nodes.signer = Some(Arc::clone(&signer));
+    let ca = Arc::new(Ca {
+        nodes: Mutex::new(nodes),
+        sessions: Arc::default(),
+        signer,
+        attester,
+    });
+
+    // Bind both before accepting either. Only the socket selects the handler.
+    let public = TcpListener::bind((Ipv4Addr::UNSPECIFIED, https::ATTESTATION_PORT)).await?;
+    let private = TcpListener::bind((Ipv4Addr::UNSPECIFIED, https::CA_MANAGEMENT_PORT)).await?;
+    let issuer = Arc::clone(&ca);
+    let attestation = https::serve_on(
+        public,
         Arc::clone(&certificates),
-        https::ClientAuth::OptionalPossession,
-        move |key| {
-            let signer = Arc::new(Signer { key, certificates });
-            let mut nodes = Nodes::with_verification(&signer.key, verification);
-            nodes.signer = Some(Arc::clone(&signer));
-            let ca = Arc::new(Ca {
-                nodes: Mutex::new(nodes),
-                sessions: Arc::default(),
-                signer,
-                attester,
-            });
-            move |request| {
-                let ca = Arc::clone(&ca);
-                async move { ca.handle(request).await }
+        https::ClientAuth::None,
+        move |request| {
+            let ca = Arc::clone(&issuer);
+            async move {
+                nodekit::handle_ca(request, &ca.signer.key, &ca.attester, &BUILD, &ca.sessions)
+                    .await
             }
         },
-    )
+    );
+    let management = https::serve_on(
+        private,
+        certificates,
+        https::ClientAuth::Possession,
+        move |request| {
+            let ca = Arc::clone(&ca);
+            async move { ca.management(request).await }
+        },
+    );
+    tokio::try_join!(attestation, management)?;
+    Ok(())
 }
 
 struct Ca {
@@ -114,12 +121,12 @@ struct Ca {
 }
 
 impl Ca {
-    async fn handle(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    async fn management(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
         if request.uri().path() == "/assign" {
             if request.method() != Method::POST {
                 return binding::post_only();
             }
-            return https::empty(
+            return binding::assign_response(
                 self.assign(request)
                     .await
                     .err()
@@ -127,10 +134,9 @@ impl Ca {
             );
         }
         if request.uri().path() == "/node" || request.uri().path().starts_with("/node/") {
-            let peer = request.extensions().get::<https::PeerAddr>().copied();
-            return nodes_response(request, peer.map(https::PeerAddr::address), &self.nodes).await;
+            return nodes_response(request, &self.nodes).await;
         }
-        nodekit::handle_ca(request, &self.signer.key, &self.attester, &self.sessions).await
+        https::empty(StatusCode::NOT_FOUND)
     }
 
     async fn assign(&self, request: Request<Incoming>) -> Result<(), StatusCode> {
@@ -161,7 +167,6 @@ enum VerificationStatus {
     Ready {
         issuer: String,
         certificate: String,
-        model: Option<String>,
         #[serde(skip)]
         until: i64,
         #[serde(skip)]
@@ -418,11 +423,10 @@ struct Issued {
 }
 
 impl Issued {
-    fn ready(&self, connection: &https::Connection, deadline: Instant) -> VerificationStatus {
+    fn ready(&self, deadline: Instant) -> VerificationStatus {
         VerificationStatus::Ready {
             issuer: URL_SAFE_NO_PAD.encode(self.issuer.der()),
             certificate: URL_SAFE_NO_PAD.encode(self.leaf.der()),
-            model: connection.generate_model().map(str::to_owned),
             until: self.leaf.not_after() - certificate::RENEW_SECONDS,
             deadline,
         }
@@ -582,7 +586,7 @@ async fn certified_node(
                     .unwrap_or(0);
                     let deadline = established + Duration::from_secs(remaining);
                     if let Ok(mut s) = control.status.lock() {
-                        *s = credential.ready(&connection, deadline);
+                        *s = credential.ready(deadline);
                     }
                     let renewed = control.ready.serve(&mut connection, leaf, deadline).await;
                     if let Ok(mut s) = control.status.lock() {
@@ -677,8 +681,7 @@ impl Local {
                 "run CA from the nodekit workspace with its sibling image executable".into(),
             );
         }
-        // Do not expose this whole tree to the worker. Only cache + its own job
-        // are writable mounts, even though both live below source/target.
+        // The trusted image tool runs in the CA service root. Reject redirected state.
         for path in [self.source.join("target"), self.source.join("target/image")] {
             std::fs::create_dir_all(&path)?;
             if path.canonicalize()? != path {
@@ -687,11 +690,6 @@ impl Local {
         }
         private_directory(&self.cache)?;
         private_directory(&self.work)?;
-        for tool in ["/usr/bin/bwrap", "/usr/bin/pasta"] {
-            if !std::path::Path::new(tool).is_file() {
-                return Err("verification requires bubblewrap and pasta".into());
-            }
-        }
         Ok(())
     }
 }
@@ -759,25 +757,6 @@ impl Local {
     }
 }
 
-#[derive(Serialize)]
-struct LocalBuild<'a> {
-    target: &'static str,
-    provider: &'a str,
-    revision: &'a str,
-    manifest: &'a str,
-}
-
-impl<'a> From<&'a EvidenceBody> for LocalBuild<'a> {
-    fn from(body: &'a EvidenceBody) -> Self {
-        Self {
-            target: "node",
-            provider: &body.provider,
-            revision: &body.revision,
-            manifest: &body.manifest,
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalPrepared {
@@ -817,7 +796,7 @@ impl LocalPrepared {
             || self.inputs.target != "node"
             || self.inputs.provider != first.response.provider
             || self.inputs.revision != first.response.revision
-            || self.inputs.format.as_deref() != Some("intel-tdx-v4")
+            || self.inputs.format.as_deref() != Some(first.response.format.as_str())
             || self.inputs.manifest_sha256
                 != format!("{:x}", Sha256::digest(first.response.manifest.as_bytes()))
             || [
@@ -829,19 +808,13 @@ impl LocalPrepared {
             ]
             .iter()
             .any(|value| !sha256(value))
-            || self.artifact.parent()
-                != Some(
-                    config
-                        .cache
-                        .join(&self.key)
-                        .join("workspace/target/image/artifacts/gcp-assembly")
-                        .as_path(),
-                )
-            || !self
-                .artifact
-                .file_name()
-                .and_then(|v| v.to_str())
-                .is_some_and(sha256)
+            || !nodekit::providers::gcp::expected::boot_output(&self.artifact, "node", &self.key)
+            || std::fs::read_link(
+                config
+                    .cache
+                    .join("roots")
+                    .join(format!("native-{}", self.key)),
+            )? != self.artifact
         {
             return Err("prepared image identity differs from requested artifacts".into());
         }
@@ -889,7 +862,9 @@ struct CertificatePolicy {
 
 impl LocalBinding {
     fn check(&self, key: &str, fresh: &Candidate) -> Result<(), https::Error> {
-        if self.kind != "local-image-binding-v1"
+        fresh.response.validate()?;
+        if !fresh.response.is_gcp_tdx_v4()
+            || self.kind != "local-image-binding-v1"
             || self.key != key
             || self.provider != fresh.response.provider
             || self.revision != fresh.response.revision
@@ -910,60 +885,46 @@ async fn local_check(
     connection: &mut https::Connection,
     first: &Candidate,
 ) -> Result<Candidate, https::Error> {
-    use std::os::unix::fs::PermissionsExt as _;
-    if first.response.provider != "gcp" {
+    if !first.response.is_gcp_tdx_v4() {
         return Err("local image verification supports GCP TDX only".into());
     }
     let deadline = Instant::now() + Duration::from_mins(45);
-    let permit = Arc::new(
-        connection
-            .while_open(tokio::time::timeout_at(
-                deadline,
-                Arc::clone(&config.slots).acquire_owned(),
-            ))
-            .await???,
-    );
-    config.initialize()?;
-    let work = tempfile::Builder::new()
-        .prefix("image-verification-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(&config.work)?
-        .keep();
-    eprintln!("ca: local verification records: {}", work.display());
-    let prepare = work.join("prepare.json");
-    std::fs::write(
-        &prepare,
-        serde_json::to_vec(&LocalBuild::from(&first.response))?,
-    )?;
-    let prepared = work.join("prepared.json");
-    connection
-        .while_open(tokio::time::timeout_at(
-            deadline,
-            local_job(
-                config,
-                "prepare-local",
-                &work,
-                &prepare,
-                &prepared,
-                Arc::clone(&permit),
-            ),
-        ))
+    let permit = connection
+        .while_open(tokio::time::timeout_at(deadline, async {
+            let slot = Arc::clone(&config.slots).acquire_owned().await?;
+            config.initialize()?;
+            nodekit::worker::Work::create(&config.work, "image-verification-", slot).await
+        }))
         .await???;
-    let prepared: LocalPrepared = serde_json::from_slice(&local_read(&prepared, 16 * 1024)?)?;
-    prepared.check(config, first)?;
+    let work = permit.path();
+    eprintln!("ca: local verification records: {}", work.display());
+    let prepared = connection
+        .while_open(tokio::time::timeout_at(deadline, async {
+            let result = measure(config, work, &first.response, Arc::clone(&permit)).await?;
+            result.check(config, first)?;
+            let path = result.artifact.clone();
+            #[cfg(test)]
+            let path = if config.fixture {
+                work.join("payload")
+            } else {
+                path
+            };
+            nodekit::worker::verify_payload(&path, &result.payload_sha256, Arc::clone(&permit))
+                .await?;
+            Ok::<_, https::Error>(result)
+        }))
+        .await???;
     let mut fresh = challenge(connection).await?;
-    if first.spki != fresh.spki
-        || first.response.provider != fresh.response.provider
-        || first.response.revision != fresh.response.revision
-        || first.response.manifest != fresh.response.manifest
-    {
+    if first.spki != fresh.spki || !first.response.same_build(&fresh.response) {
         return Err("node build changed during preparation".into());
     }
     let request = work.join("verify.json");
     std::fs::write(
         &request,
         serde_json::to_vec(&serde_json::json!({
-            "build": LocalBuild::from(&fresh.response), "report": fresh.response.report,
+            "build": {"target":"node", "provider":fresh.response.provider,
+                "format":fresh.response.format, "revision":fresh.response.revision,
+                "manifest":fresh.response.manifest}, "report": fresh.response.report,
             "auxiliary": fresh.response.auxiliary, "report_data": fresh.expected_report_data,
         }))?,
     )?;
@@ -1019,75 +980,37 @@ async fn verify_candidate(
     image_policy(&quote, &prepared.measurements)
 }
 
-// Bootstrap a nonzero-UID user namespace before foreground Pasta. With NNP,
-// Pasta's default UID-0 mapping loses SETFCAP before bwrap's exec, so Linux
-// rejects bwrap's nested mapping of parent UID 0. Only this trusted namespace
-// receives network/setup capabilities; the CA's host capabilities are unchanged.
-// Pasta skips creating another user namespace, then inner bwrap drops every
-// capability and hides Pasta's TUN/network handles. Both bwrap layers own PID
-// namespaces; teardown must also stop descendants that escape the process group.
-// There is no direct-execution fallback.
-fn sandbox(config: &Local, work: &std::path::Path) -> Result<std::process::Command, https::Error> {
-    #[cfg(test)]
-    if config.fixture {
-        return Ok(std::process::Command::new(&config.image));
-    }
-    let executable = std::env::current_exe()?;
-    #[cfg(test)]
-    let executable = executable
-        .parent()
-        .and_then(std::path::Path::parent)
-        .ok_or("missing test CA executable parent")?
-        .join("ca");
-    nodekit::worker::command(
-        &nodekit::worker::Paths {
-            image: &config.image,
-            source: &config.source,
-            cache: &config.cache,
-            launcher: &executable,
-        },
-        work,
-    )
-}
-
-#[cfg(test)]
-use nodekit::worker::parse_bootstrap_stores;
-
-async fn local_job(
+async fn measure(
     config: &Local,
-    action: &str,
     work: &std::path::Path,
-    request: &std::path::Path,
-    result: &std::path::Path,
-    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
-) -> Result<(), https::Error> {
-    let mut command = sandbox(config, work)?;
-    command
-        .arg(action)
-        .arg("--source")
-        .arg(&config.source)
-        .arg("--cache")
-        .arg(&config.cache)
-        .arg("--request")
-        .arg(request)
-        .arg("--result")
-        .arg(result)
-        .current_dir(&config.source)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", work)
-        .env("TMPDIR", work)
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC");
+    candidate: &EvidenceBody,
+    permit: Arc<nodekit::worker::Work>,
+) -> Result<LocalPrepared, https::Error> {
     #[cfg(test)]
-    let discover_tools = !config.fixture;
+    let mut command = if config.fixture {
+        let mut cmd = std::process::Command::new(&config.image);
+        cmd.current_dir(&config.source)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", work)
+            .env("TMPDIR", work);
+        cmd
+    } else {
+        nodekit::worker::command(&config.image, &config.source, work)?
+    };
     #[cfg(not(test))]
-    let discover_tools = true;
-    if discover_tools {
-        command.env("NODEKIT_NIX", nix_discovery::binary()?);
-        command.env("NODEKIT_BOOTSTRAP_CA", nix_discovery::certificate()?);
-    }
-    nodekit::worker::run(command, &work.join(format!("{action}.log")), permit).await
+    let mut command = nodekit::worker::command(&config.image, &config.source, work)?;
+    nodekit::worker::measurement(
+        &mut command,
+        work,
+        "node",
+        &candidate.provider,
+        &candidate.format,
+        &candidate.revision,
+        &candidate.manifest,
+    )?;
+    let result = nodekit::worker::run(command, permit).await?;
+    Ok(serde_json::from_slice(&result)?)
 }
 
 struct Nodes {
@@ -1186,21 +1109,11 @@ impl Nodes {
     }
 }
 
-async fn nodes_response<B>(
-    request: Request<B>,
-    peer: Option<SocketAddr>,
-    nodes: &Mutex<Nodes>,
-) -> Response<Full<Bytes>>
+async fn nodes_response<B>(request: Request<B>, nodes: &Mutex<Nodes>) -> Response<Full<Bytes>>
 where
     B: Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    // Temporary development reachability restriction, NOT coordinator auth.
-    // Never expose this endpoint through a loopback reverse proxy. Forwarded
-    // headers cannot grant access. Missing transport context fails closed.
-    if !peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback()) {
-        return https::empty(StatusCode::FORBIDDEN);
-    }
     if request.uri().query().is_some() {
         return https::empty(StatusCode::BAD_REQUEST);
     }
@@ -1471,6 +1384,10 @@ fn test_identity() -> Arc<https::Certificates> {
 mod http_fixture;
 
 #[cfg(test)]
+#[path = "../../tests/support/build_inputs.rs"]
+mod build_inputs;
+
+#[cfg(test)]
 #[path = "../../tests/support/local_verify.rs"]
 mod local_tests;
 
@@ -1484,38 +1401,8 @@ mod assignment_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::fmt::Write as _;
-
-    #[test]
-    fn bootstrap_inventory_accepts_only_bounded_sorted_store_roots() {
-        let first = format!("/nix/store/{}-a", "a".repeat(32));
-        let second = format!("/nix/store/{}-b", "b".repeat(32));
-        assert_eq!(
-            parse_bootstrap_stores(&format!("{first}\n{second}\n"))
-                .unwrap()
-                .len(),
-            2
-        );
-        for text in [
-            String::new(),
-            "/usr/bin/nix".into(),
-            format!("{first}/bin/nix"),
-            format!("{first}\n{first}"),
-            format!("{second}\n{first}"),
-            format!("{first}'"),
-            format!("{first}\n\n{second}"),
-        ] {
-            assert!(parse_bootstrap_stores(&text).is_err(), "{text}");
-        }
-        let mut excessive = String::new();
-        for index in 0..1025 {
-            writeln!(&mut excessive, "/nix/store/{}-{index:04}", "a".repeat(32)).unwrap();
-        }
-        assert!(parse_bootstrap_stores(&excessive).is_err());
-    }
-
     use super::http_fixture::peer::{Peer, Reply};
+    use super::*;
 
     async fn wait_for(mut condition: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(4), async {
@@ -1555,7 +1442,8 @@ mod tests {
                 candidate.expected_report_data,
                 nodekit::attestation::report_data(&nonce, &peer.spki)
             );
-            assert_eq!(candidate.response.report, [1, 2, 3]);
+            assert_eq!(candidate.response.report, [4, 0, 2, 0, 0x81, 0, 0, 0]);
+            assert_eq!(candidate.response.manifest, "fixture\n");
             assert_eq!(candidate.response.auxiliary, [7, 8]);
         }
         // Past the old 10s connection deadline and the first real H2 ping/ACK.
@@ -1731,7 +1619,7 @@ mod tests {
 
     #[test]
     fn evidence_envelope_validation_preserves_native_auxiliary_and_rejects_bad_metadata() {
-        let valid = serde_json::json!({"provider":"gcp","revision":"a".repeat(40),"manifest":"x","report":"AQ","auxiliary":"Bwg"});
+        let valid = serde_json::json!({"provider":"gcp","format":"intel-tdx-v4","revision":"a".repeat(40),"manifest":"eA","report":"BAACAIEAAAA","auxiliary":"Bwg"});
         assert_eq!(
             EvidenceBody::parse(&serde_json::to_vec(&valid).unwrap())
                 .unwrap()
@@ -1741,7 +1629,10 @@ mod tests {
         for (field, value) in [
             ("provider", serde_json::json!("")),
             ("revision", serde_json::json!("not-a-revision")),
-            ("manifest", serde_json::json!("x".repeat(65537))),
+            (
+                "manifest",
+                serde_json::json!(URL_SAFE_NO_PAD.encode(vec![b'x'; 65537])),
+            ),
             ("report", serde_json::json!("")),
             (
                 "report",
@@ -1786,7 +1677,6 @@ mod tests {
             request
                 .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
                 .unwrap(),
-            Some("127.0.0.1:1234".parse().unwrap()),
             state,
         )
         .await
@@ -1829,7 +1719,6 @@ mod tests {
         *old.lock().unwrap() = VerificationStatus::Ready {
             issuer: "issuer".into(),
             certificate: "cert".into(),
-            model: Some("m".into()),
             until: i64::MAX,
             deadline: Instant::now() + Duration::from_secs(5),
         };
@@ -2005,34 +1894,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_transport_loopback_context_allows_local_control() {
+    async fn list_does_not_require_a_source_address() {
         let nodes = state();
-        for peer in [None, Some("10.0.0.1:1234".parse().unwrap())] {
-            let request = Request::builder()
-                .method("GET")
-                .uri("/node")
-                .header("origin", "https://coordinator.example")
-                .header("x-forwarded-for", "127.0.0.1")
-                .header("forwarded", "for=127.0.0.1")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
-            assert_eq!(
-                nodes_response(request, peer, &nodes).await.status(),
-                StatusCode::FORBIDDEN
-            );
-        }
-        for peer in ["[::1]:1234", "[::ffff:127.0.0.1]:1234"] {
-            let request = Request::builder()
-                .uri("/node")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
-            assert_eq!(
-                nodes_response(request, Some(peer.parse().unwrap()), &nodes)
-                    .await
-                    .status(),
-                StatusCode::OK
-            );
-        }
+        let request = Request::builder()
+            .uri("/node")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            nodes_response(request, &nodes).await.status(),
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -2085,21 +1956,14 @@ mod tests {
                 .header(name, extra)
                 .body(Full::new(Bytes::from_static(b"{\"nodes\":[]}")))
                 .unwrap();
-            assert_eq!(
-                nodes_response(request, Some("127.0.0.1:1".parse().unwrap()), &nodes)
-                    .await
-                    .status(),
-                status
-            );
+            assert_eq!(nodes_response(request, &nodes).await.status(), status);
         }
         let request = Request::builder()
             .uri("/node?x=1")
             .body(Full::new(Bytes::new()))
             .unwrap();
         assert_eq!(
-            nodes_response(request, Some("127.0.0.1:1".parse().unwrap()), &nodes)
-                .await
-                .status(),
+            nodes_response(request, &nodes).await.status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(tag(&nodes), etag);

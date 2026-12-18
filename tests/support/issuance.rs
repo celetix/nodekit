@@ -16,9 +16,10 @@ fn fixture(spki: Vec<u8>) -> Candidate {
         expected_report_data: Vec::new(),
         response: EvidenceBody {
             provider: "gcp".into(),
+            format: "intel-tdx-v4".into(),
             revision: "a".repeat(40),
             manifest: "fixture".into(),
-            report: vec![1; 64],
+            report: vec![4, 0, 2, 0, 0x81, 0, 0, 0],
             auxiliary: Vec::new(),
         },
         binding: None,
@@ -55,7 +56,7 @@ fn issuance_requires_current_scope_fresh_binding_and_explicit_certificate_policy
     let active = Mutex::new(true);
     let leaf = signer.issue(&slot, candidate.clone(), &active).unwrap();
     assert_eq!(leaf.leaf.spki(), peer.subject_public_key_info());
-    for change in 0..7 {
+    for change in 0..8 {
         let mut changed = candidate.clone();
         match change {
             0 => changed.binding = None,
@@ -74,6 +75,7 @@ fn issuance_requires_current_scope_fresh_binding_and_explicit_certificate_policy
             4 => changed.received_at -= Duration::from_secs(121),
             5 => changed.nonce[0] ^= 1,
             6 => changed.response.report[0] ^= 1,
+            7 => changed.response.format = "intel-tdx-v5".into(),
             _ => unreachable!(),
         }
         assert!(signer.issue(&slot, changed, &active).is_err());

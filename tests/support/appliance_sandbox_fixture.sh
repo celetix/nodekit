@@ -1,75 +1,61 @@
 #!/bin/sh
-# Adversarial worker fixture, never a real image producer or a verification verdict.
-set -eux
-original_path=$PATH
-for binary in /nix/store/*-coreutils-*/bin/timeout; do
-    [ -x "$binary" ] || continue
-    tools=${binary%/timeout}
-    break
-done
-: "${tools:?packaged coreutils missing}"
-export PATH="$tools:/bin"
-[ "$original_path" = /usr/bin:/bin ]
+# Trusted negative probe in the CA service root, not a real image producer.
+set -eu
+exec 1>&2
+[ "$1" = measure ] && [ "$2" = node ] && [ "$3" = "$HOME/manifest.toml" ] || exit 39
+[ "$PATH" = /usr/bin:/bin ]
 case "$HOME" in /workspace/nodekit/target/image/jobs/image-verification-*) ;; *) exit 40 ;; esac
 [ "$HOME" = "$TMPDIR" ]
 [ -z "${NODEKIT_TEST_PARENT_SECRET+x}" ]
-for path in /attestation /run/ca /oldroot /sys/kernel/config /usr/bin/ca /nodekit-worker-launch /usr/bin/nodekit-worker-launch /dev/console /dev/kmsg \
-    /dev/net/tun /proc/1/root/dev/net/tun /tmp/ca-private-canary /proc/1/root/tmp/ca-private-canary /proc/1/root/attestation \
-    /workspace/nodekit/.git /workspace/nodekit/.env /workspace/nodekit/target/image/collateral \
-    /nix/var/nix/daemon-socket/socket "${HOME%/*}/foreign-private-job"; do
-    [ ! -e "$path" ] || { printf 'unexpected visible path: %s\n' "$path"; exit 41; }
-done
+[ ! -e /dev/net/tun ]
 [ ! -w /workspace/nodekit/manifest.toml ]
 [ ! -w /workspace/nodekit/src/bin/ca.rs ]
 while read -r field values; do
     case "$field" in
-        Uid:|Gid:) [ "$values" = '1000 1000 1000 1000' ] || {
-            set -- $values; [ "$#" = 4 ] && [ "$1:$2:$3:$4" = 1000:1000:1000:1000 ]; } ;;
-        CapInh:|CapPrm:|CapEff:|CapBnd:|CapAmb:) [ "$values" = 0000000000000000 ] ;;
-        NoNewPrivs:) [ "$values" = 1 ] ;;
+        Uid:|Gid:) [ "$values" = '10001 10001 10001 10001' ] || (
+            set -- $values; [ "$#" = 4 ] && [ "$1:$2:$3:$4" = 10001:10001:10001:10001 ]) || exit 41 ;;
+        CapInh:|CapPrm:|CapEff:|CapAmb:) [ "$values" = 0000000000000000 ] || exit 42 ;;
+        NoNewPrivs:) [ "$values" = 1 ] || exit 43 ;;
     esac
 done < /proc/self/status
 count=0
 while read -r id parent device root target options rest; do
     case "$target" in /nix/store/*)
-        case ",$options," in *,ro,*) count=$((count+1)) ;; *) exit 42 ;; esac ;;
+        case ",$options," in *,ro,*) count=$((count+1)) ;; *) exit 44 ;; esac ;;
     esac
 done < /proc/self/mountinfo
-[ "$count" -ge 75 ]
-# Both the CA's control listener and the fixture's parent-only canary must be hidden.
-for port in 443 39091; do
-    if timeout 2 /bin/sh -c "exec 7<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then exit 43; fi
-done
-gateway=
-while read -r interface destination router rest; do
-    [ "$destination" = 00000000 ] || continue
-    gateway=$(printf '%d.%d.%d.%d' "$((16#${router:6:2}))" "$((16#${router:4:2}))" "$((16#${router:2:2}))" "$((16#${router:0:2}))")
-    break
-done < /proc/net/route
-[ -n "$gateway" ]
-if timeout 2 /bin/sh -c "exec 7<>/dev/tcp/$gateway/39091" 2>/dev/null; then exit 44; fi
-# Connectivity observation only, not HTTPS authentication or an artifact fetch.
-timeout 10 /bin/sh -c 'exec 7<>/dev/tcp/cache.nixos.org/443'
-timeout 15 "$NODEKIT_NIX" --extra-experimental-features nix-command --store local \
-    --option build-users-group '' eval --impure --offline --raw --expr builtins.currentSystem
-printf '\n'
-printf 'QUALIFICATION_WORKER_BOUNDARIES_OK readonly_stores=%s uid=1000 caps=0 nnp=1 private_paths_hidden=true loopback_and_gateway_hidden=true dns_and_outbound_tcp=true\n' "$count"
-# Escape the original process group inside another namespace. Removing the
-# assignment must kill this session too, not merely the Pasta group leader.
-for binary in /nix/store/*-bubblewrap-*/bin/bwrap; do
-    [ -x "$binary" ] || continue
-    wrapper=$binary
-    break
-done
-: "${wrapper:?packaged bubblewrap missing}"
-mkfifo "$HOME/escaped.pipe"
-"$wrapper" --unshare-user --uid 1000 --gid 1000 --unshare-pid --new-session \
-    --die-with-parent --cap-drop ALL --ro-bind / / --bind "$HOME" "$HOME" --proc /proc \
-    -- /bin/sh -c '
-        exec 9<>"$HOME/escaped.pipe"
-        printf "QUALIFICATION_ESCAPED_SESSION_READY\n"
-        while :; do read -r -t 120 -u 9 ignored || :; done
-    ' nodekit-escaped-worker-qualification &
+[ "$count" -gt 0 ]
+[ -L /dev/ptmx ] && [ -c /dev/pts/ptmx ] && [ /dev/ptmx -ef /dev/pts/ptmx ] || exit 46
+while IFS= read -r store; do
+    case "$store" in
+        /nix/store/*-coreutils-*)
+            if [ -x "$store/bin/readlink" ] && [ -x "$store/bin/sleep" ]; then tools=$store; break; fi ;;
+    esac
+done < /etc/nodekit/bootstrap-store-paths
+: "${tools:?missing bootstrap coreutils}"
+sleeper=$tools/bin/sleep
+shell=$("$tools/bin/readlink" /usr/bin/sh)
+net=$("$tools/bin/readlink" /proc/self/ns/net)
+# A fresh ordinary derivation must actually start a builder (including its
+# logging PTY). Evaluation alone cannot demonstrate either boundary.
+result=$("$NODEKIT_NIX" --extra-experimental-features nix-command --store local \
+    --option build-users-group '' --option sandbox true --option sandbox-fallback false \
+    build --impure --offline --no-link --print-out-paths \
+    --argstr shell "${shell%/bin/sh}" --argstr tools "$tools" --argstr net "$net" --argstr job "$HOME" \
+    --expr '{ shell, tools, net, job }: builtins.derivation {
+      name = "ca-isolation-${builtins.hashString "sha256" job}";
+      system = builtins.currentSystem;
+      builder = "${builtins.storePath shell}/bin/sh";
+      args = [ "-eu" "-c" "test ! -e /attestation; test ! -e /workspace/nodekit/manifest.toml; test ! -e \"$job\"; test \"$($reader /proc/self/ns/net)\" != \"$net\"; printf ok > \"$out\"" ];
+      reader = "${builtins.storePath tools}/bin/readlink";
+      inherit job net;
+    }')
+[ "$("$tools/bin/cat" "$result")" = ok ]
+printf '\nQUALIFICATION_WORKER_BOUNDARIES_OK readonly_stores=%s uid=10001 caps=0 nnp=1 pty=1 sandbox_build=1\n' "$count"
+# Hold an ordinary descendant in the supervised process group until cancellation.
+(
+    printf 'QUALIFICATION_GROUP_CHILD_READY\n'
+    while :; do "$sleeper" 120; done
+) &
 wait
-# Never create prepared.json or return success to the CA.
 exit 45

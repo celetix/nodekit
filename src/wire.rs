@@ -14,6 +14,20 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>
     URL_SAFE_NO_PAD.decode(value).map_err(D::Error::custom)
 }
 
+/// Keep the exact UTF-8 document in memory. Only the HTTP boundary encodes it.
+pub mod manifest {
+    use super::{Deserializer, Serializer};
+    use serde::de::Error as _;
+
+    pub fn serialize<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        super::serialize(text.as_bytes(), serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+        String::from_utf8(super::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
 pub fn deserialize_array<'de, D: Deserializer<'de>, const N: usize>(
     deserializer: D,
 ) -> Result<[u8; N], D::Error> {

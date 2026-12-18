@@ -17,12 +17,27 @@ use crate::{https::Error, providers::gcp::expected::Expected};
 // SHA-256: 44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3
 pub const INTEL_ROOT: &[u8] = include_bytes!("roots/intel-sgx.der");
 
+// Native header labels only, never evidence authentication. TDX uses a u16
+// version, ECDSA P-256 key type and TDX tee type. SNP uses a u32 version.
+pub(crate) fn evidence_format(report: &[u8]) -> Option<&'static str> {
+    match report {
+        [4, 0, 2, 0, 0x81, 0, 0, 0, ..] => Some("intel-tdx-v4"),
+        [5, 0, 2, 0, 0x81, 0, 0, 0, ..] => Some("intel-tdx-v5"),
+        [3, 0, 0, 0, ..] if report.len() == 1184 => Some("amd-sev-snp-v3"),
+        [4, 0, 0, 0, ..] if report.len() == 1184 => Some("amd-sev-snp-v4"),
+        [5, 0, 0, 0, ..] if report.len() == 1184 => Some("amd-sev-snp-v5"),
+        _ => None,
+    }
+}
+
 /// Untrusted build metadata and native evidence, not an approval.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceBody {
     pub provider: String,
+    pub format: String,
     pub revision: String,
+    #[serde(with = "crate::wire::manifest")]
     pub manifest: String,
     #[serde(with = "crate::wire")]
     pub report: Vec<u8>,
@@ -43,11 +58,29 @@ impl EvidenceBody {
         Ok(value)
     }
 
-    /// Check a value decoded inside a relay envelope as well as direct responses.
+    /// The automated image appraisal profile, narrower than the wire vocabulary.
+    #[must_use]
+    pub fn is_gcp_tdx_v4(&self) -> bool {
+        self.provider == "gcp" && self.format == "intel-tdx-v4"
+    }
+
+    /// Initial and fresh evidence may differ, but the build must not.
+    #[must_use]
+    pub fn same_build(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.format == other.format
+            && self.revision == other.revision
+            && self.manifest == other.manifest
+    }
+
+    /// Check the common fields of either strict response schema.
     /// Syntax checks never approve a revision or authorize code execution.
     /// # Errors
     /// Rejects invalid metadata/evidence bounds or revision syntax.
     pub fn validate(&self) -> Result<(), Error> {
+        if evidence_format(&self.report) != Some(self.format.as_str()) {
+            return Err("evidence format does not match native report".into());
+        }
         if self.provider.is_empty()
             || self.provider.len() > 64
             || self.manifest.is_empty()
@@ -243,7 +276,7 @@ mod tests {
 
     #[test]
     fn direct_and_nested_evidence_keep_the_same_bounds() {
-        let value = serde_json::json!({"provider":"gcp","revision":"00000000","manifest":"fixture","report":"AQ","auxiliary":""});
+        let value = fixture();
         assert!(EvidenceBody::parse(&serde_json::to_vec(&value).unwrap()).is_ok());
         for field in ["provider", "revision", "manifest"] {
             let mut bad = value.clone();
@@ -251,18 +284,41 @@ mod tests {
             let nested: EvidenceBody = serde_json::from_value(bad).unwrap();
             assert!(nested.validate().is_err());
         }
-        assert!(EvidenceBody::parse(br#"{"provider":"gcp","provider":"gcp","revision":"00000000","manifest":"fixture","report":"AQ","auxiliary":""}"#).is_err());
+        assert!(EvidenceBody::parse(br#"{"provider":"gcp","provider":"gcp","format":"intel-tdx-v4","revision":"00000000","manifest":"Zml4dHVyZQ","report":"BAACAIEAAAA","auxiliary":""}"#).is_err());
         let mut bad = value;
         bad["extra"] = serde_json::json!(true);
         assert!(EvidenceBody::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+
+    fn fixture() -> serde_json::Value {
+        serde_json::json!({"provider":"gcp","format":"intel-tdx-v4","revision":"00000000",
+            "manifest":"Zml4dHVyZQ","report":"BAACAIEAAAA","auxiliary":""})
+    }
+
+    #[test]
+    fn format_is_required_and_must_match_the_report() {
+        let mut value = fixture();
+        value.as_object_mut().unwrap().remove("format");
+        assert!(EvidenceBody::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+        for wrong in ["", "tdx", "intel-tdx-v5", "amd-sev-snp-v4"] {
+            value["format"] = wrong.into();
+            assert!(EvidenceBody::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
+        let first = EvidenceBody::parse(&serde_json::to_vec(&fixture()).unwrap()).unwrap();
+        let mut fresh = first.clone();
+        fresh.report[0] = 5;
+        fresh.format = "intel-tdx-v5".into();
+        fresh.validate().unwrap();
+        assert!(!first.same_build(&fresh));
+        assert!(!fresh.is_gcp_tdx_v4());
     }
 
     #[test]
     fn evidence_rejects_arrays_and_noncanonical_base64_before_use() {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-        let valid = serde_json::json!({"provider":"gcp","revision":"00000000","manifest":"fixture","report":"AQ","auxiliary":""});
-        for field in ["report", "auxiliary"] {
+        let valid = fixture();
+        for field in ["manifest", "report", "auxiliary"] {
             for value in [
                 serde_json::json!([]),
                 serde_json::json!([1]),
@@ -278,11 +334,25 @@ mod tests {
                 assert!(EvidenceBody::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
             }
         }
-        for (field, limit) in [("report", 16 * 1024), ("auxiliary", 64 * 1024)] {
+        for text in ["schema = 3\n", "_w"] {
+            let mut bad = valid.clone();
+            bad["manifest"] = text.into();
+            assert!(EvidenceBody::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+        for (field, limit) in [
+            ("manifest", 64 * 1024),
+            ("report", 16 * 1024),
+            ("auxiliary", 64 * 1024),
+        ] {
             let mut boundary = valid.clone();
-            boundary[field] = serde_json::json!(URL_SAFE_NO_PAD.encode(vec![255; limit]));
+            let mut bytes = vec![b'x'; limit];
+            if field == "report" {
+                bytes[..8].copy_from_slice(&[4, 0, 2, 0, 0x81, 0, 0, 0]);
+            }
+            boundary[field] = serde_json::json!(URL_SAFE_NO_PAD.encode(&bytes));
             assert!(EvidenceBody::parse(&serde_json::to_vec(&boundary).unwrap()).is_ok());
-            boundary[field] = serde_json::json!(URL_SAFE_NO_PAD.encode(vec![255; limit + 1]));
+            bytes.push(b'x');
+            boundary[field] = serde_json::json!(URL_SAFE_NO_PAD.encode(&bytes));
             assert!(EvidenceBody::parse(&serde_json::to_vec(&boundary).unwrap()).is_err());
         }
         let mut empty_report = valid;

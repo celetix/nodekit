@@ -6,11 +6,11 @@ use crate::{
 };
 use sha2::{Digest as _, Sha256};
 
-async fn control_connection(
+async fn remote_control_connection(
     address: SocketAddr,
     identity: &Certificates,
     expected: &[u8],
-    source: Option<std::net::IpAddr>,
+    source: std::net::IpAddr,
 ) -> Connection {
     let (cert, client) = identity.client_identity().unwrap();
     let config = rustls::ClientConfig::builder_with_provider(transport_provider())
@@ -19,22 +19,16 @@ async fn control_connection(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(CaBootstrapVerifier))
         .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(client)));
-    let connection = if let Some(ip) = source {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(SocketAddr::new(ip, 0)).unwrap();
-        Connection::handshake(
-            Box::new(socket.connect(address).await.unwrap()),
-            "nodekit".into(),
-            config,
-            Instant::now() + certificate_lifetime(cert.not_after()),
-        )
-        .await
-        .unwrap()
-    } else {
-        Connection::open(address, "nodekit".into(), config, Some(cert.not_after()))
-            .await
-            .unwrap()
-    };
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(source, 0)).unwrap();
+    let connection = Connection::handshake(
+        Box::new(socket.connect(address).await.unwrap()),
+        "nodekit".into(),
+        config,
+        Instant::now() + certificate_lifetime(cert.not_after()),
+    )
+    .await
+    .unwrap();
     assert_eq!(connection.spki(), expected);
     connection
 }
@@ -43,14 +37,15 @@ async fn assignment_server(
     store: Arc<Certificates>,
     mut node: Connection,
     leaf: Certificate,
-) -> (SocketAddr, tokio::task::JoinHandle<Result<(), Error>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let config = ServerConfig::builder_with_provider(transport_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_client_cert_verifier(Arc::new(ClientVerifier { mandatory: false }))
-        .with_cert_resolver(Arc::new(certificates::Selection::new(Arc::clone(&store))));
+) -> (
+    SocketAddr,
+    SocketAddr,
+    tokio::task::JoinHandle<Result<(), Error>>,
+) {
+    let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let private = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let attestation = public.local_addr().unwrap();
+    let management = private.local_addr().unwrap();
     let sessions = Arc::new(CaSessions::default());
     let placement = Arc::new(binding::Placement::default());
     let worker = placement.clone();
@@ -59,46 +54,62 @@ async fn assignment_server(
             .serve(&mut node, &leaf, Instant::now() + Duration::from_secs(120))
             .await
     });
-    let task = tokio::spawn(serve_with_store(
-        listener,
-        config,
+    let control_sessions = Arc::clone(&sessions);
+    let control = serve_on(
+        private,
+        Arc::clone(&store),
+        ClientAuth::Possession,
         move |req| {
-            let sessions = sessions.clone();
+            let sessions = Arc::clone(&control_sessions);
             let placement = placement.clone();
             async move {
-                if req.uri().path() == "/assign" {
-                    let status = match binding::prepare(req, &sessions).await {
-                        Ok((name, lease)) if name == "abcdef2345" => placement
-                            .confirm(lease)
-                            .await
-                            .err()
-                            .unwrap_or(StatusCode::NO_CONTENT),
-                        Ok(_) => StatusCode::NOT_FOUND,
-                        Err(s) => s,
-                    };
-                    return empty(status);
+                if req.uri().path() != "/assign" {
+                    return empty(StatusCode::NOT_FOUND);
                 }
-                let exporter = req.extensions().get::<Arc<SessionExporter>>().unwrap();
-                crate::evidence_response(
-                    attestation::Evidence {
-                        report: vec![1],
-                        auxiliary: vec![],
-                    },
-                    || {
-                        sessions
-                            .issue(
-                                exporter,
-                                KeyFingerprint::from_headers(req.headers())
-                                    .ok_or(StatusCode::UNAUTHORIZED)?,
-                            )
-                            .map(Some)
-                    },
-                )
+                let status = match binding::prepare(req, &sessions).await {
+                    Ok((name, lease)) if name == "abcdef2345" => placement
+                        .confirm(lease)
+                        .await
+                        .err()
+                        .unwrap_or(StatusCode::NO_CONTENT),
+                    Ok(_) => StatusCode::NOT_FOUND,
+                    Err(s) => s,
+                };
+                binding::assign_response(status)
             }
         },
-        Some(store),
-    ));
-    (address, task)
+    );
+    let evidence = serve_on(public, store, ClientAuth::None, move |req| {
+        let sessions = Arc::clone(&sessions);
+        async move {
+            if req.uri().path() != "/attestation" {
+                return empty(StatusCode::NOT_FOUND);
+            }
+            let exporter = req.extensions().get::<Arc<SessionExporter>>().unwrap();
+            crate::evidence_response(
+                attestation::Evidence {
+                    // Header-only TDX v4 fixture for session framing, not appraisal.
+                    report: vec![4, 0, 2, 0, 0x81, 0, 0, 0],
+                    auxiliary: vec![],
+                },
+                &crate::BUILD,
+                || {
+                    sessions
+                        .issue(
+                            exporter,
+                            KeyFingerprint::from_headers(req.headers())
+                                .ok_or(StatusCode::UNAUTHORIZED)?,
+                        )
+                        .map(Some)
+                },
+            )
+        }
+    });
+    let task = tokio::spawn(async move {
+        tokio::try_join!(control, evidence)?;
+        Ok(())
+    });
+    (attestation, management, task)
 }
 
 async fn issued(cli: &mut Connection) -> (serde_json::Value, crate::session::Metadata) {
@@ -121,7 +132,7 @@ async fn issued(cli: &mut Connection) -> (serde_json::Value, crate::session::Met
 }
 
 #[tokio::test]
-async fn key_release_requires_local_control_issuing_session_and_issuer_owned_connection() {
+async fn key_release_requires_possession_issuing_session_and_issuer_owned_connection() {
     let (ca_key, ca, ca_identity) = issuer();
     let (_, _, core_identity) = issuer();
     let (_, _, foreign_identity) = issuer();
@@ -158,27 +169,32 @@ async fn key_release_requires_local_control_issuing_session_and_issuer_owned_con
     let mut verify_key = Connection::connect_issued(node.address, &ca, &leaf, &ca_identity)
         .await
         .unwrap();
-    let (address, server) = assignment_server(Arc::new(ca_identity), node_conn, leaf).await;
-    let mut cli = Connection::connect_ca(address).await.unwrap();
+    let (attestation, management, server) =
+        assignment_server(Arc::new(ca_identity), node_conn, leaf).await;
+    let mut cli = Connection::connect_ca(attestation).await.unwrap();
     let (assign, meta) = issued(&mut cli).await;
     assert_eq!(
         post(&mut cli, "/assign", assign.clone()).await.status(),
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
     if let Ok(source) = std::env::var("NODEKIT_TEST_CONTROL_PEER") {
-        let mut remote = control_connection(
-            address,
+        let mut remote = remote_control_connection(
+            management,
             &core_identity,
             ca.spki(),
-            Some(source.parse().unwrap()),
+            source.parse().unwrap(),
         )
         .await;
         assert_eq!(
             post(&mut remote, "/assign", assign.clone()).await.status(),
-            StatusCode::FORBIDDEN
+            StatusCode::NO_CONTENT
         );
     }
-    let mut core = control_connection(address, &core_identity, ca.spki(), None).await;
+    let mut core = Connection::connect_ca_management(management, &core_identity)
+        .await
+        .unwrap();
+    assert_eq!(core.spki(), ca.spki());
+    assert_eq!(core.peer_certificate(), cli.peer_certificate());
     reject_invalid_assignments(&mut core, &assign).await;
     let ack = post(&mut core, "/assign", assign.clone()).await;
     assert_eq!(ack.status(), StatusCode::NO_CONTENT);
@@ -221,7 +237,8 @@ async fn reject_invalid_assignments(core: &mut Connection, assign: &serde_json::
     for unusable in [wrong, absent] {
         let response = post(core, "/assign", unusable).await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(response.body().is_empty());
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.body().as_ref(), br#"{"code":"session_expired"}"#);
     }
     for id in [
         "verified",

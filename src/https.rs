@@ -45,8 +45,10 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub enum ClientAuth {
     None,
     Possession,
-    OptionalPossession,
 }
+
+pub const ATTESTATION_PORT: u16 = 443;
+pub const CA_MANAGEMENT_PORT: u16 = 444;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -100,26 +102,42 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Error>,
 {
-    let builder = ServerConfig::builder_with_provider(transport_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])?;
-    let builder = match client_auth {
-        ClientAuth::None => builder.with_no_client_auth(),
-        ClientAuth::Possession | ClientAuth::OptionalPossession => builder
-            .with_client_cert_verifier(Arc::new(ClientVerifier {
-                mandatory: matches!(client_auth, ClientAuth::Possession),
-            })),
-    };
-    let config =
-        builder.with_cert_resolver(Arc::new(certificates::Selection::new(Arc::clone(&store))));
-    let handler = handler(key);
-
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async move {
-            let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 443))).await?;
-            serve_with_store(listener, config, handler, Some(store)).await
+            let listener =
+                TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, ATTESTATION_PORT)).await?;
+            // Construct the application only after bind and inside its runtime:
+            // the Node may now start its engine management task.
+            serve_on(listener, store, client_auth, handler(key)).await
         })
+}
+
+/// Serve one already-bound socket with its own TLS policy and request handler.
+/// # Errors
+/// Returns TLS configuration, certificate renewal or listener failures.
+pub async fn serve_on<F, Fut, B>(
+    listener: TcpListener,
+    store: Arc<Certificates>,
+    client_auth: ClientAuth,
+    handler: F,
+) -> Result<(), Error>
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Error>,
+{
+    let builder = ServerConfig::builder_with_provider(transport_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let builder = match client_auth {
+        ClientAuth::None => builder.with_no_client_auth(),
+        ClientAuth::Possession => builder.with_client_cert_verifier(Arc::new(ClientVerifier)),
+    };
+    let config =
+        builder.with_cert_resolver(Arc::new(certificates::Selection::new(Arc::clone(&store))));
+    serve_with_store(listener, config, handler, Some(store)).await
 }
 
 /// Actual accepted TCP peer, inserted by the transport, never from HTTP headers.
@@ -203,7 +221,12 @@ where
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     let config = Arc::new(config);
     let handler = Arc::new(handler);
-    let connections = Arc::new(Semaphore::new(64));
+    // Reserve half the CA's existing process budget for each listener.
+    let limit = match &store {
+        Some(store) if store.bootstrap()?.is_ca() => 32,
+        _ => 64,
+    };
+    let connections = Arc::new(Semaphore::new(limit));
 
     loop {
         let incoming = async {
@@ -419,7 +442,6 @@ pub fn needs_reappraisal(error: &Error) -> bool {
 /// intentionally discloses the service bearer to the TLS peer before appraisal.
 /// Dropping it drops the H2 driver/socket; there is no detached driver task.
 pub struct Connection {
-    generate_model: Option<String>,
     sender: h2::client::SendRequest<Bytes>,
     driver: h2::client::Connection<ConnectionStream, Bytes>,
     ping: h2::PingPong,
@@ -434,11 +456,30 @@ impl Connection {
     /// # Errors
     /// Fails on deadlines, invalid bootstrap certificates or protocol errors.
     pub async fn connect(address: SocketAddr, identity: &Certificates) -> Result<Self, Error> {
+        Self::connect_with_identity(address, identity, Arc::new(BootstrapVerifier)).await
+    }
+
+    /// Possession mTLS to the CA management listener. The caller must independently
+    /// authenticate the CA before using this connection for management.
+    /// # Errors
+    /// Rejects invalid client or CA profiles and TLS/H2 failures.
+    pub async fn connect_ca_management(
+        address: SocketAddr,
+        identity: &Certificates,
+    ) -> Result<Self, Error> {
+        Self::connect_with_identity(address, identity, Arc::new(CaBootstrapVerifier)).await
+    }
+
+    async fn connect_with_identity(
+        address: SocketAddr,
+        identity: &Certificates,
+        verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    ) -> Result<Self, Error> {
         let (client, key) = identity.client_identity()?;
         let config = rustls::ClientConfig::builder_with_provider(transport_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(BootstrapVerifier))
+            .with_custom_certificate_verifier(verifier)
             .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
         Self::open(
             address,
@@ -547,29 +588,7 @@ impl Connection {
         if response.status() != StatusCode::NO_CONTENT {
             return Err("issued certificate protocol confirmation failed".into());
         }
-        let mut models = response.headers().get_all("nodekit-generate-model").iter();
-        if let Some(model) = models.next() {
-            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-            if models.next().is_some() || model.as_bytes().len() > 342 {
-                return Err("invalid generate model advertisement".into());
-            }
-            let model = String::from_utf8(URL_SAFE_NO_PAD.decode(model.as_bytes())?)?;
-            if model.is_empty()
-                || model.len() > 256
-                || model.trim() != model
-                || model.chars().any(char::is_control)
-            {
-                return Err("invalid generate model advertisement".into());
-            }
-            connection.generate_model = Some(model);
-        }
         Ok(connection)
-    }
-
-    /// Configured operation/model reported on the authenticated issued HEAD, not engine health.
-    #[must_use]
-    pub fn generate_model(&self) -> Option<&str> {
-        self.generate_model.as_deref()
     }
 
     async fn open(
@@ -646,7 +665,6 @@ impl Connection {
             return Err("certificate expired during H2 setup".into());
         }
         Ok(Self {
-            generate_model: None,
             sender,
             driver,
             ping,
@@ -889,9 +907,7 @@ impl rustls::client::danger::ServerCertVerifier for BootstrapVerifier {
 /// Certificate profile and key-possession verification, never CA approval.
 /// No trust roots or caller-key allowlist; `CertificateVerify` is mandatory.
 #[derive(Debug)]
-struct ClientVerifier {
-    mandatory: bool,
-}
+struct ClientVerifier;
 
 impl rustls::server::danger::ClientCertVerifier for ClientVerifier {
     fn offer_client_auth(&self) -> bool {
@@ -899,7 +915,7 @@ impl rustls::server::danger::ClientCertVerifier for ClientVerifier {
     }
 
     fn client_auth_mandatory(&self) -> bool {
-        self.mandatory
+        true
     }
 
     fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
@@ -1107,9 +1123,11 @@ mod tests {
                     // Synthetic native bytes exercise the success response path, not appraisal.
                     crate::evidence_response(
                         attestation::Evidence {
-                            report: vec![1],
+                            // Header-only TDX v4 fixture for session framing, not appraisal.
+                            report: vec![4, 0, 2, 0, 0x81, 0, 0, 0],
                             auxiliary: vec![],
                         },
+                        &crate::BUILD,
                         || {
                             let fingerprint =
                                 crate::session::KeyFingerprint::from_headers(request.headers())

@@ -39,7 +39,7 @@ async fn management(
 
 fn start_server(output: &Path) -> (Server, std::path::PathBuf) {
     std::fs::create_dir_all(output).unwrap();
-    // Real CA executable and mandatory namespace supervisor, but an explicitly
+    // Real CA executable and the direct measurement launcher, but an explicitly
     // fake artifact producer. It cannot authenticate a Quote or return a verdict.
     let source = output.join("workspace");
     for name in ["src", "crates", "image", "target/debug", "target/image"] {
@@ -92,7 +92,7 @@ async fn wait_for_worker_cleanup(server: &Server) {
 }
 
 #[tokio::test]
-#[ignore = "requires namespace helpers and mount-only TSM fixture; fake artifact producer, no fresh hardware"]
+#[ignore = "requires Nix discovery and mount-only TSM fixture; fake artifact producer, no fresh hardware"]
 async fn normal_ca_server_put_starts_image_verification_without_a_second_command() {
     let output = std::env::var("NODEKIT_TEST_PROCESS_RECORDS").unwrap();
     let output = Path::new(&output);
@@ -106,9 +106,7 @@ async fn normal_ca_server_put_starts_image_verification_without_a_second_command
     let mut connection = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             assert!(server.0.try_wait().unwrap().is_none());
-            if let Ok(connection) =
-                https::Connection::connect_ca("127.0.0.1:443".parse().unwrap()).await
-            {
+            if let Ok(connection) = super::http::management_connection().await {
                 break connection;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

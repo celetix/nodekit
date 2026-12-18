@@ -1,7 +1,7 @@
 //! Service authorization for two private operations; never a task or a trust verdict.
 mod placement;
 use crate::{
-    https::{self, Certificates, Connection, PeerAddr, TlsContext},
+    https::{self, Certificates, Connection, TlsContext},
     session::CaSessions,
     wire,
 };
@@ -41,21 +41,13 @@ pub(crate) struct Assign {
     pub api_key_fingerprint: [u8; 32],
 }
 
-/// Direct local management only until there is a private service control path.
-/// Neither a forwarded peer header nor possession mTLS alone grants remote control.
+/// Possession mTLS and session checks do not establish the caller's service role.
 /// # Errors
-/// Refuses nonlocal/missing transport peers, missing client certificates and invalid assignments.
+/// Refuses missing client certificates and invalid assignments.
 pub async fn prepare(
     request: Request<Incoming>,
     sessions: &CaSessions,
 ) -> Result<(String, Lease), StatusCode> {
-    if !request
-        .extensions()
-        .get::<PeerAddr>()
-        .is_some_and(|p| p.address().ip().to_canonical().is_loopback())
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
     let context = request
         .extensions()
         .get::<Arc<TlsContext>>()
@@ -237,7 +229,45 @@ pub(crate) struct Bindings {
     entries: Mutex<BTreeMap<Slot, Entry>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct Acquired {
+    pub key: Zeroizing<[u8; 32]>,
+    until: i64,
+    deadline: Instant,
+}
+
+impl Acquired {
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub fn check_live(&self) -> Result<(), StatusCode> {
+        if self.until <= now() || self.deadline <= Instant::now() {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        Ok(())
+    }
+}
+
 impl Bindings {
+    pub(crate) fn acquire(&self, issuer: &str, id: &[u8; 32]) -> Result<Acquired, StatusCode> {
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let e = entries
+            .get(&(issuer.to_owned(), *id))
+            .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let handle = Acquired {
+            key: e.key.clone(),
+            until: e.until,
+            deadline: e.deadline,
+        };
+        handle.check_live()?;
+        Ok(handle)
+    }
+
+    #[cfg(test)]
     pub(crate) fn live(&self, issuer: &str, id: &[u8; 32]) -> Result<bool, StatusCode> {
         let entries = self
             .entries
@@ -336,6 +366,24 @@ impl Bindings {
         };
         https::empty(result.err().unwrap_or(StatusCode::NO_CONTENT))
     }
+}
+
+/// Encode an assignment result without revealing why a session cannot be used.
+#[must_use]
+pub fn assign_response(status: StatusCode) -> Response<Full<Bytes>> {
+    let mut response = https::empty(status);
+    if status == StatusCode::UNPROCESSABLE_ENTITY {
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        *response.body_mut() = Full::new(Bytes::from_static(br#"{"code":"session_expired"}"#));
+    }
+    response
 }
 
 #[must_use]

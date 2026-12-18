@@ -2,7 +2,7 @@
 mod http;
 
 #[test]
-fn https_loop_uses_the_process_key_without_client_authentication() {
+fn ca_separates_attestation_and_management_with_one_process_key() {
     http::serves_https(env!("CARGO_BIN_EXE_ca"), "ca", 443);
 }
 

@@ -28,6 +28,10 @@ async fn service_server(
     provider: Arc<rustls::crypto::CryptoProvider>,
     tasks: Option<crate::task::Tasks>,
 ) -> Server {
+    #[cfg(all(target_os = "linux", feature = "fs-verity"))]
+    let management = tasks
+        .as_ref()
+        .map(|_| crate::state::runtime::Management::fixture());
     let tasks = tasks.map(Arc::new);
     let bindings = (!ca).then(|| Arc::new(crate::binding::Bindings::default()));
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
@@ -41,7 +45,7 @@ async fn service_server(
     let builder = if ca {
         builder.with_no_client_auth()
     } else {
-        builder.with_client_cert_verifier(Arc::new(ClientVerifier { mandatory: true }))
+        builder.with_client_cert_verifier(Arc::new(ClientVerifier))
     };
     let config =
         builder.with_cert_resolver(Arc::new(certificates::Selection::new(Arc::clone(&store))));
@@ -58,7 +62,18 @@ async fn service_server(
             let bindings = bindings.clone();
             let counter = Arc::clone(&counter);
             let tasks = tasks.clone();
+            #[cfg(all(target_os = "linux", feature = "fs-verity"))]
+            let management = management.clone();
             async move {
+                #[cfg(all(target_os = "linux", feature = "fs-verity"))]
+                if request.uri().path() == "/state"
+                    && let Some(manager) = management
+                {
+                    return manager
+                        .handle(request, &serving)
+                        .await
+                        .map(crate::task::full);
+                }
                 if request.uri().path() == "/task"
                     && let (Some(tasks), Some(bindings)) = (tasks.as_ref(), bindings.as_ref())
                 {
@@ -74,13 +89,9 @@ async fn service_server(
                         .map(crate::task::full);
                 }
                 if request.uri().path() == "/cert" {
-                    crate::certificate_response(
-                        request,
-                        &serving,
-                        tasks.as_ref().and_then(|t| t.model()),
-                    )
-                    .await
-                    .map(crate::task::full)
+                    crate::certificate_response(request, &serving)
+                        .await
+                        .map(crate::task::full)
                 } else {
                     empty(StatusCode::NOT_FOUND).map(crate::task::full)
                 }
@@ -99,6 +110,7 @@ async fn service_server(
 
 #[path = "binding_exchange.rs"]
 mod binding_exchange;
+#[cfg(unix)]
 #[path = "task_exchange.rs"]
 mod task_exchange;
 
@@ -460,7 +472,7 @@ fn client_verifier_has_no_root_allowlist_but_rejects_supplied_chains() {
     use rustls::server::danger::ClientCertVerifier as _;
     let (_, cert, _) = issuer();
     let der = rustls::pki_types::CertificateDer::from(cert.der());
-    let verifier = ClientVerifier { mandatory: true };
+    let verifier = ClientVerifier;
     assert!(verifier.offer_client_auth());
     assert!(verifier.client_auth_mandatory());
     assert!(verifier.root_hint_subjects().is_empty());

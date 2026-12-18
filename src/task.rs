@@ -2,8 +2,13 @@
 mod stream;
 
 use crate::{
-    binding::{self, Bindings},
+    binding::{self, Acquired, Bindings},
+    endpoint::{Endpoint, RUN_LIMIT, Serving},
     https::{self, Certificates, TlsContext},
+    session::{
+        input::{self, Position, ResponseContext},
+        output,
+    },
     wire,
 };
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
@@ -17,7 +22,6 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     io,
-    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -28,7 +32,6 @@ use tokio::{
 
 const INPUT_LIMIT: usize = 1024 * 1024;
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
-const RUN_LIMIT: Duration = Duration::from_secs(60);
 const FENCE: Duration = Duration::from_secs(120);
 type Output = UnsyncBoxBody<Bytes, io::Error>;
 
@@ -46,6 +49,7 @@ pub(crate) fn full(body: Full<Bytes>) -> Output {
 enum Task {
     Generate {
         task_id: String,
+        placement_id: String,
         #[serde(default, deserialize_with = "session_id")]
         session_id: Option<[u8; 32]>,
         request: Generate,
@@ -84,7 +88,86 @@ struct StreamOptions {
 #[serde(deny_unknown_fields)]
 struct Message {
     role: Role,
-    content: String,
+    content: Content,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Content {
+    Text(String),
+    Blocks(Vec<Block>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum Block {
+    #[serde(rename = "text")]
+    Text { text: String },
+}
+
+impl Generate {
+    fn open(&mut self, binding: &Acquired, id: &[u8; 32]) -> Result<ResponseContext, StatusCode> {
+        let mut slots = Vec::new();
+        for (i, m) in self.messages.iter().enumerate() {
+            let pos = Position {
+                message: u32::try_from(i).map_err(|_| StatusCode::BAD_REQUEST)?,
+                block: 0,
+                array: false,
+                role: match m.role {
+                    Role::System => 0,
+                    Role::User => 1,
+                    Role::Assistant => 2,
+                },
+            };
+            match &m.content {
+                Content::Text(t) => slots.push((pos, t.as_str())),
+                Content::Blocks(b) if !b.is_empty() && b.len() <= 4096 - slots.len() => {
+                    for (j, Block::Text { text }) in b.iter().enumerate() {
+                        slots.push((
+                            Position {
+                                block: u32::try_from(j).map_err(|_| StatusCode::BAD_REQUEST)?,
+                                array: true,
+                                ..pos
+                            },
+                            text,
+                        ));
+                    }
+                }
+                Content::Blocks(_) => return Err(StatusCode::BAD_REQUEST),
+            }
+            if slots.len() > 4096 {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
+        let opened = input::decrypt_input(
+            &binding.key,
+            id,
+            &self.model,
+            self.max_tokens,
+            (
+                self.stream,
+                self.stream_options
+                    .as_ref()
+                    .is_some_and(|o| o.include_usage),
+            ),
+            &slots,
+        )
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let mut texts = opened.texts.into_iter();
+        for m in &mut self.messages {
+            let count = match &m.content {
+                Content::Text(_) => 1,
+                Content::Blocks(b) => b.len(),
+            };
+            let mut plain = String::new();
+            for _ in 0..count {
+                let t = texts.next().ok_or(StatusCode::BAD_REQUEST)?;
+                plain.push_str(std::str::from_utf8(&t).map_err(|_| StatusCode::BAD_REQUEST)?);
+            }
+            m.content = Content::Text(plain);
+        }
+        Ok(opened.context)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,83 +178,50 @@ enum Role {
     System,
 }
 
-struct Engine {
-    client: reqwest::Client,
-    url: String,
-    model: String,
-}
-
-impl Engine {
-    fn new(address: SocketAddr, model: String) -> Result<Self, https::Error> {
-        if !address.ip().is_loopback()
-            || address.port() == 0
-            || model.trim() != model
-            || model.is_empty()
-            || model.len() > 256
-            || model.chars().any(char::is_control)
-        {
-            return Err("invalid local generate engine configuration".into());
-        }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(RUN_LIMIT)
-            .build()?;
-        Ok(Self {
-            client,
-            url: format!("http://{address}/v1/chat/completions"),
-            model,
-        })
-    }
-
+impl Endpoint {
     async fn generate(
         &self,
         request: &Generate,
         guard: ActiveTask,
+        protection: Option<(&Acquired, ResponseContext)>,
     ) -> Result<Response<Output>, StatusCode> {
         let deadline = Instant::now() + RUN_LIMIT;
+        let protection = protection
+            .map(|(binding, ctx)| {
+                let (_, identity) = &self.execution;
+                let record = output::model::Record::seal(&binding.key, ctx, identity)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                Ok::<_, StatusCode>((binding, record))
+            })
+            .transpose()?;
         let payload = serde_json::to_vec(request).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some((binding, _)) = &protection {
+            binding.check_live()?;
+        }
         let mut upstream = self
             .client
-            .post(&self.url)
+            // HTTP framing only: the client always connects over AF_UNIX.
+            .post("http://localhost/v1/chat/completions")
             .header(header::CONTENT_TYPE, "application/json")
             .body(payload)
             .send()
             .await
             .map_err(|err| engine_failure(&err))?;
-        if upstream.status() != StatusCode::OK {
-            return Err(StatusCode::BAD_GATEWAY);
-        }
-        let media = if request.stream {
-            "text/event-stream"
-        } else {
-            "application/json"
-        };
-        let mut types = upstream.headers().get_all(header::CONTENT_TYPE).iter();
-        if !types
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(';').next())
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case(media))
-            || types.next().is_some()
-            || upstream.headers().contains_key(header::CONTENT_ENCODING)
-            || upstream
-                .content_length()
-                .is_some_and(|n| n > OUTPUT_LIMIT as u64)
-        {
-            return Err(StatusCode::BAD_GATEWAY);
-        }
+        let media = validate_engine_response(&upstream, request.stream)?;
         let output = if request.stream {
             let res: Response<reqwest::Body> = upstream.into();
             let usage = request
                 .stream_options
                 .as_ref()
                 .is_some_and(|o| o.include_usage);
-            stream::Events::new(res.into_body(), deadline, self.model.clone(), usage, guard)
-                .boxed_unsync()
+            let events =
+                stream::Events::new(res.into_body(), deadline, self.model.clone(), usage, guard);
+            if let Some((binding, record)) = &protection {
+                events.protect(binding, record)
+            } else {
+                events
+            }
+            .boxed_unsync()
         } else {
             let mut bytes = Vec::new();
             while let Some(chunk) = timeout_at(deadline, upstream.chunk())
@@ -189,13 +239,69 @@ impl Engine {
             if !completion(&value, &self.model) {
                 return Err(StatusCode::BAD_GATEWAY);
             }
+            let bytes = if let Some((binding, record)) = &protection {
+                binding.check_live()?;
+                let result = output::GenerateResult::from_engine(
+                    &value,
+                    &self.model,
+                    time::OffsetDateTime::now_utc().unix_timestamp(),
+                )
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let sealed = record
+                    .encrypt_result(&binding.key, &result)
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let wire = serde_json::to_vec(
+                    &result
+                        .carrier(&self.model, &sealed)
+                        .map_err(|_| StatusCode::BAD_GATEWAY)?,
+                )
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                if wire.len() > OUTPUT_LIMIT {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                binding.check_live()?;
+                wire
+            } else {
+                bytes
+            };
             full(Full::new(Bytes::from(bytes)))
         };
-        Ok(Response::builder()
-            .header(header::CONTENT_TYPE, media)
-            .body(output)
-            .expect("static response headers"))
+        let mut reply = Response::builder().header(header::CONTENT_TYPE, media);
+        if let Some((binding, record)) = protection {
+            binding.check_live()?;
+            reply = reply
+                .header(output::model::HEADER, record.header().clone())
+                .header(header::CACHE_CONTROL, "no-store");
+        }
+        Ok(reply.body(output).expect("static response headers"))
     }
+}
+
+fn validate_engine_response(
+    upstream: &reqwest::Response,
+    stream: bool,
+) -> Result<&'static str, StatusCode> {
+    let media = if stream {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    let mut types = upstream.headers().get_all(header::CONTENT_TYPE).iter();
+    if upstream.status() != StatusCode::OK
+        || !types
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(media))
+        || types.next().is_some()
+        || upstream.headers().contains_key(header::CONTENT_ENCODING)
+        || upstream
+            .content_length()
+            .is_some_and(|n| n > OUTPUT_LIMIT as u64)
+    {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    Ok(media)
 }
 
 fn engine_failure(err: &reqwest::Error) -> StatusCode {
@@ -227,6 +333,7 @@ struct ActiveTask {
     id: String,
     seen: Ids,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    generation: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 impl Drop for ActiveTask {
@@ -240,36 +347,25 @@ impl Drop for ActiveTask {
 }
 
 pub(crate) struct Tasks {
-    engine: Option<Engine>,
+    engine: Serving,
     seen: Ids,
     slots: Arc<Semaphore>,
 }
 
 impl Tasks {
-    pub(crate) fn model(&self) -> Option<&str> {
-        self.engine.as_ref().map(|engine| engine.model.as_str())
-    }
-
-    pub(crate) fn load() -> Result<Self, https::Error> {
-        use std::env::{VarError::NotPresent, var};
-        let engine = match (var("NODEKIT_GENERATE_ADDR"), var("NODEKIT_GENERATE_MODEL")) {
-            (Err(NotPresent), Err(NotPresent)) => None,
-            (Ok(address), Ok(model)) => Some((address.parse()?, model)),
-            _ => {
-                return Err("generate engine address and model must be configured together".into());
-            }
-        };
-        Self::new(engine)
-    }
-
-    pub(crate) fn new(engine: Option<(SocketAddr, String)>) -> Result<Self, https::Error> {
-        Ok(Self {
-            engine: engine
-                .map(|(addr, model)| Engine::new(addr, model))
-                .transpose()?,
+    pub(crate) fn with_engine(engine: Serving) -> Self {
+        Self {
+            engine,
             seen: Ids::default(),
             slots: Arc::new(Semaphore::new(4)),
-        })
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn socket_fixture(path: &std::path::Path, model: &str) -> Self {
+        Self::with_engine(Serving::fixture(
+            Endpoint::socket(model.to_owned(), path).unwrap(),
+        ))
     }
 
     fn admit(&self, id: String) -> Result<ActiveTask, StatusCode> {
@@ -296,6 +392,7 @@ impl Tasks {
             id,
             seen: Arc::clone(&self.seen),
             _permit: permit,
+            generation: None,
         })
     }
 
@@ -310,6 +407,14 @@ impl Tasks {
         }
         match self.execute(request, store, bindings).await {
             Ok(r) => r,
+            Err(StatusCode::UNPROCESSABLE_ENTITY) => Response::builder()
+                .status(StatusCode::UNPROCESSABLE_ENTITY)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full(Full::new(Bytes::from_static(
+                    br#"{"code":"binding_unavailable"}"#,
+                ))))
+                .expect("static binding error"),
             Err(status) => https::empty(status).map(full),
         }
     }
@@ -332,11 +437,13 @@ impl Tasks {
         }
         let Task::Generate {
             task_id,
+            placement_id,
             session_id,
-            request,
+            mut request,
         } = binding::read(request, INPUT_LIMIT).await?;
         let leaf = context.current_issued(store).ok_or(StatusCode::FORBIDDEN)?;
-        if !(1..=64).contains(&task_id.len())
+        if !crate::valid_id(&placement_id, 6)
+            || !(1..=64).contains(&task_id.len())
             || !task_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
@@ -348,24 +455,34 @@ impl Tasks {
         {
             return Err(StatusCode::BAD_REQUEST);
         }
-        if let Some(id) = session_id {
-            // This engine adapter handles ordinary text only. A live binding is NOT
-            // permission to forward protected strings, or to emit unprotected output.
-            return Err(if bindings.live(leaf.name(), &id)? {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::UNPROCESSABLE_ENTITY
-            });
+        let acquired = if let Some(id) = session_id {
+            Some((id, bindings.acquire(leaf.name(), &id)?))
+        } else {
+            if request
+                .messages
+                .iter()
+                .any(|m| matches!(m.content, Content::Blocks(_)))
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            None
+        };
+        let (engine, lease) = self.engine.acquire(&request.model, &placement_id)?;
+        let mut guard = self.admit(task_id)?;
+        guard.generation = Some(lease);
+        let protection = if let Some((id, key)) = &acquired {
+            let ctx = request.open(key, id)?;
+            context.current_issued(store).ok_or(StatusCode::FORBIDDEN)?;
+            Some((key, ctx))
+        } else {
+            None
+        };
+        if let Some((key, _)) = protection {
+            return timeout_at(key.deadline(), engine.generate(&request, guard, protection))
+                .await
+                .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?;
         }
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if request.model != engine.model {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        let guard = self.admit(task_id)?;
-        engine.generate(&request, guard).await
+        engine.generate(&request, guard, None).await
     }
 }
 
@@ -373,9 +490,15 @@ impl Tasks {
 mod tests {
     use super::*;
 
+    fn idle_tasks() -> Tasks {
+        Tasks::with_engine(Serving {
+            published: tokio::sync::watch::channel((crate::endpoint::State::Idle, None)).1,
+        })
+    }
+
     #[tokio::test(start_paused = true)]
     async fn active_ids_survive_backpressure_and_dropped_tasks_are_fenced() {
-        let tasks = Tasks::new(None).unwrap();
+        let tasks = idle_tasks();
         let active: Vec<_> = (0..4)
             .map(|n| tasks.admit(n.to_string()).unwrap())
             .collect();
@@ -392,18 +515,38 @@ mod tests {
         assert!(tasks.admit("0".into()).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn engine_configuration_only_accepts_fixed_local_generate_targets() {
-        for addr in ["0.0.0.0:80", "192.0.2.5:8000", "127.0.0.1:0"] {
-            assert!(Engine::new(addr.parse().unwrap(), "model".into()).is_err());
+    fn socket_engine_still_requires_a_canonical_model_name() {
+        for model in ["", " x", "line\nbreak", &"m".repeat(257)] {
+            assert!(Endpoint::socket(model.to_owned(), crate::endpoint::SOCKET.as_ref()).is_err());
         }
-        let engine = Engine::new("[::1]:8000".parse().unwrap(), "model".into()).unwrap();
-        assert_eq!(engine.url, "http://[::1]:8000/v1/chat/completions");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires the isolated engine volume/restart fixture on a native disposable VM"]
+    async fn supervised_engine_socket_fixture() {
+        let tasks = Tasks::socket_fixture(crate::endpoint::SOCKET.as_ref(), "fixture");
+        let request: Generate = serde_json::from_value(
+            serde_json::json!({"model":"fixture","messages":[{"role":"user","content":"fixture"}]}),
+        )
+        .unwrap();
+        let (endpoint, _lease) = tasks.engine.acquire("fixture", "pabc23").unwrap();
+        let response = endpoint
+            .generate(&request, tasks.admit("fixture".into()).unwrap(), None)
+            .await
+            .unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let content = &value["choices"][0]["message"]["content"];
+        assert!(content == "cold" || content == "warm");
+        println!("fixture-cache={content}");
     }
 
     #[tokio::test]
     async fn usage_is_an_ordered_engine_event_not_a_synthetic_chunk() {
-        let tasks = Tasks::new(None).unwrap();
+        let tasks = idle_tasks();
         let finish = serde_json::json!({"id":"a","object":"chat.completion.chunk","model":"m","choices":[{"delta":{},"index":0,"finish_reason":"length"}]});
         let usage = serde_json::json!({"id":"a","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"total_tokens":12}});
         for (i, (events, ok)) in [
@@ -433,7 +576,7 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_or_invalid_sse_never_gets_a_success_terminal() {
-        let tasks = Tasks::new(None).unwrap();
+        let tasks = idle_tasks();
         let finish = serde_json::json!({"id":"a","object":"chat.completion.chunk","model":"m","choices":[{"delta":{},"index":0,"finish_reason":"stop"}]});
         let frames = [
             "data: [DONE]\n\n".into(),

@@ -203,15 +203,18 @@ pub mod peer {
         let _ = nonces.send(nonce);
         let mut status = 200;
         let body = match reply {
-        Reply::Evidence | Reply::Encoded => serde_json::json!({"provider":"native","revision":"a".repeat(40),"manifest":"fixture\n","report":"AQID","auxiliary":"Bwg"}).to_string(),
-        Reply::LocalEvidence | Reply::LocalChanging => serde_json::json!({"provider":"gcp","revision":"a".repeat(40),"manifest":if matches!(reply, Reply::LocalChanging) { format!("fixture {nonce:?}") } else { "fixture\n".into() },"report":"AQID","auxiliary":""}).to_string(),
+        Reply::Evidence | Reply::Encoded => serde_json::json!({"provider":"native","format":"intel-tdx-v4","revision":"a".repeat(40),"manifest":URL_SAFE_NO_PAD.encode(b"fixture\n"),"report":"BAACAIEAAAA","auxiliary":"Bwg"}).to_string(),
+        Reply::LocalEvidence | Reply::LocalChanging => {
+            let manifest = if matches!(reply, Reply::LocalChanging) { format!("fixture {nonce:?}") } else { "fixture\n".into() };
+            serde_json::json!({"provider":"gcp","format":"intel-tdx-v4","revision":"a".repeat(40),"manifest":URL_SAFE_NO_PAD.encode(manifest),"report":"BAACAIEAAAA","auxiliary":""}).to_string()
+        }
         Reply::LocalReplay | Reply::LocalReplayVariant => {
             let quote = include_bytes!("../image/fixtures/gcp-binding/quote.bin");
             let end = 636 + u32::from_le_bytes(quote[632..636].try_into().unwrap()) as usize;
             let manifest = if matches!(reply, Reply::LocalReplayVariant) {
                 format!("{}\n# Same revision, separate automatic assignment variant.\n", include_str!("../../manifest.toml"))
             } else { include_str!("../../manifest.toml").to_owned() };
-            serde_json::json!({"provider":"gcp", "revision":"66899003f8e7b1f4baacd6859b3dff8ba86bbb7f", "manifest":manifest, "report":URL_SAFE_NO_PAD.encode(&quote[..end]), "auxiliary":""}).to_string()
+            serde_json::json!({"provider":"gcp", "revision":"66899003f8e7b1f4baacd6859b3dff8ba86bbb7f", "format":"intel-tdx-v4", "manifest":URL_SAFE_NO_PAD.encode(manifest), "report":URL_SAFE_NO_PAD.encode(&quote[..end]), "auxiliary":""}).to_string()
         }
         Reply::SavedReplay => {
             let body = std::fs::read_to_string(std::env::var_os("NODEKIT_TEST_REPLAY_BODY").unwrap()).unwrap();
@@ -429,6 +432,23 @@ impl ServerCertVerifier for PinnedCa {
     }
 }
 
+fn identity() -> nodekit::https::Certificates {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let certificate = nodekit::certificate::Certificate::create_self_signed(&key, true).unwrap();
+    nodekit::https::Certificates::new(&key, certificate).unwrap()
+}
+
+pub async fn management_connection() -> Result<nodekit::https::Connection, nodekit::https::Error> {
+    nodekit::https::Connection::connect_ca_management("127.0.0.1:444".parse()?, &identity()).await
+}
+
+fn management_client(config: &ClientConfig) -> Arc<ClientConfig> {
+    let mut config = config.clone();
+    let (_, key) = identity().client_identity().unwrap();
+    config.client_auth_cert_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(key));
+    Arc::new(config)
+}
+
 fn client(
     certificate: Option<&CertificateDer<'static>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
@@ -449,10 +469,7 @@ fn client(
     if let Some(certificate) = certificate {
         roots.add(certificate.clone()).unwrap();
     }
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let certificate = nodekit::certificate::Certificate::create_self_signed(&key, true).unwrap();
-    let identity = nodekit::https::Certificates::new(&key, certificate).unwrap();
-    let (_, client_key) = identity.client_identity().unwrap();
+    let (_, client_key) = identity().client_identity().unwrap();
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -713,8 +730,53 @@ fn assert_hybrid_only(
     assert!(connect(address, classical, "nodekit").is_err());
 }
 
+async fn check_ca_listeners(management: SocketAddr, certificate: &CertificateDer<'_>) {
+    // TLS 1.3 clients can observe a missing-certificate alert only on their first read.
+    if let Ok(mut anonymous) = nodekit::https::Connection::connect_ca(management).await {
+        assert!(
+            anonymous
+                .request(request("GET", "/node"), Bytes::new(), 1024)
+                .await
+                .is_err()
+        );
+    }
+    let mut control = management_connection().await.unwrap();
+    assert_eq!(control.peer_certificate(), certificate.as_ref());
+    for method in ["HEAD", "POST"] {
+        let response = control
+            .request(
+                evidence_request(true, method, "/attestation"),
+                Bytes::new(),
+                1024,
+            )
+            .await
+            .unwrap();
+        empty_response(&response, 404);
+    }
+    let response = control
+        .request(request("GET", "/assign"), Bytes::new(), 1024)
+        .await
+        .unwrap();
+    empty_response(&response, 405);
+}
+
+fn rejects_occupied_management_port(binary: &str, management: SocketAddr) {
+    let _occupied = std::net::TcpListener::bind(management).unwrap();
+    let mut child = Server(Command::new(binary).stderr(Stdio::null()).spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "CA started without management");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(child.0.wait().unwrap().code(), Some(1));
+}
+
 pub fn serves_https(binary: &str, name: &str, port: u16) {
     let directory = tempfile::tempdir().unwrap();
+    let management: SocketAddr = "127.0.0.1:444".parse().unwrap();
+    if name == "ca" {
+        rejects_occupied_management_port(binary, management);
+    }
     let (mut server, address) = start(binary, directory.path(), port);
     let certificate = capture(address);
     let public_key = check_certificate(&certificate, name == "ca");
@@ -756,18 +818,11 @@ pub fn serves_https(binary: &str, name: &str, port: u16) {
         .unwrap();
     let assignments = runtime.block_on(async {
         let assignments = if name == "ca" {
-            manages_nodes(address, &config, &public_key).await;
-            Some(connects_nodes(address, &config).await)
+            check_ca_listeners(management, &certificate).await;
+            let management_config = management_client(&config);
+            manages_nodes(management, &management_config, &public_key).await;
+            Some(connects_nodes(management, &management_config).await)
         } else {
-            let mut session = Session::open(address, &config).await;
-            empty_response(
-                &session.exchange(request("GET", "/node"), "", false).await,
-                404,
-            );
-            empty_response(
-                &session.exchange(request("PUT", "/node"), "", false).await,
-                404,
-            );
             None
         };
         certificate_routes(address, &config, name == "ca").await;
@@ -797,7 +852,7 @@ pub fn serves_https(binary: &str, name: &str, port: u16) {
         let config = client(Some(&replacement), nodekit::https::transport_provider());
         binds_nonce_to_tls_key(address, &config, &replacement_key, name == "ca").await;
         if let Some(previous) = assignments {
-            let mut session = Session::open(address, &config).await;
+            let mut session = Session::open(management, &management_client(&config)).await;
             let response = session.exchange(request("GET", "/node"), "", false).await;
             assert_eq!(response.status(), 200);
             assert_eq!(
@@ -907,7 +962,7 @@ async fn manages_nodes(
 ) -> String {
     use sha2::{Digest, Sha256};
     let before = std::fs::read("/attestation/inblob").unwrap();
-    control_rejects_nonloopback_peer(address, config).await;
+    control_ignores_source_address(address, config).await;
     let mut session = Session::open(address, config).await;
     let initial = session.exchange(request("GET", "/node"), "", false).await;
     assert_eq!(initial.status(), 200);
@@ -1038,7 +1093,7 @@ async fn rejects_node_updates(session: &mut Session, tag: &str, snapshot: &str) 
     );
 }
 
-async fn control_rejects_nonloopback_peer(address: SocketAddr, config: &Arc<ClientConfig>) {
+async fn control_ignores_source_address(address: SocketAddr, config: &Arc<ClientConfig>) {
     // The isolated native runner provisions this address on its private loopback
     // interface before dropping privileges. This is a real TCP peer, not an
     // injected request extension or a caller-controlled Forwarded header.
@@ -1048,25 +1103,18 @@ async fn control_rejects_nonloopback_peer(address: SocketAddr, config: &Arc<Clie
     let source: std::net::IpAddr = source.to_str().unwrap().parse().unwrap();
     assert!(!source.is_loopback());
     let mut session = Session::open_from(address, config, Some(source)).await;
-    for method in ["GET", "PUT"] {
-        let mut request = request(method, "/node");
-        request
-            .headers_mut()
-            .insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
-        request
-            .headers_mut()
-            .insert("forwarded", "for=127.0.0.1".parse().unwrap());
-        request
-            .headers_mut()
-            .insert("origin", "https://coordinator.example".parse().unwrap());
-        empty_response(&session.exchange(request, "", false).await, 403);
-    }
-    // Only the CA control resource is restricted, not its public evidence route.
+    let response = session.exchange(request("GET", "/node"), "", false).await;
+    assert_eq!(response.status(), 200);
+    // Removing the source check does not bypass the PUT precondition.
+    let mut put = request("PUT", "/node");
+    put.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    empty_response(&session.exchange(put, "{}", false).await, 428);
     empty_response(
         &session
             .exchange(request("GET", "/attestation"), "", false)
             .await,
-        405,
+        404,
     );
 }
 
@@ -1101,6 +1149,12 @@ async fn bounds_nodes_body(address: SocketAddr, config: &Arc<ClientConfig>, etag
 async fn routes_and_reuses_connection(address: SocketAddr, config: &Arc<ClientConfig>, ca: bool) {
     let mut session = Session::open(address, config).await;
     if ca {
+        let mut spoofed = request("GET", "/node");
+        *spoofed.uri_mut() = "https://nodekit:444/node".parse().unwrap();
+        spoofed
+            .headers_mut()
+            .insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        empty_response(&session.exchange(spoofed, "", false).await, 404);
         for auth in [vec![], vec!["Basic abc"], vec!["Bearer a", "Bearer b"]] {
             let mut req = request("POST", "/attestation");
             for value in auth {
@@ -1119,6 +1173,10 @@ async fn routes_and_reuses_connection(address: SocketAddr, config: &Arc<ClientCo
         ("OPTIONS", "/attestation", 405),
         ("POST", "/", 404),
         ("POST", "/attestation/", 404),
+        ("GET", "/node", 404),
+        ("PUT", "/node", 404),
+        ("GET", "/node/aaaaaaaaaa", 404),
+        ("POST", "/assign", 404),
         ("GET", "/nodes", 404),
         ("PUT", "/nodes", 404),
     ] {
