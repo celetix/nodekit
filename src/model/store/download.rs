@@ -97,6 +97,9 @@ impl Pending {
         {
             return Err("staged model file digest mismatch".into());
         }
+        // FS_IOC_ENABLE_VERITY requires MAY_WRITE even on the read-only descriptor.
+        // Keep the private staging mode until verification, then seal permissions before publication.
+        rustix::fs::fchmod(&reader, Mode::RUSR | Mode::RGRP | Mode::ROTH)?;
         reader.sync_all()?;
         if changed.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
             return Err("model preparation superseded".into());
@@ -293,7 +296,6 @@ impl Cache {
             if changed.has_changed()? {
                 return Err("model preparation superseded".into());
             }
-            rustix::fs::fchmod(&writer, Mode::RUSR | Mode::RGRP | Mode::ROTH)?;
             writer.sync_all()?;
             drop(writer);
             pending.install(&prefix, &entry, damaged.as_ref(), Some(&changed))?;
@@ -503,9 +505,12 @@ mod tests {
         let (temp, mut writer) = Pending::create(directory(&models, "tmp").unwrap()).unwrap();
         writer.write_all(b"{}").await.unwrap();
         writer.flush().await.unwrap();
-        rustix::fs::fchmod(&writer, Mode::RUSR | Mode::RGRP | Mode::ROTH).unwrap();
+        writer.sync_all().await.unwrap();
         drop(writer.into_std().await);
         temp.install(&prefix, &entry, None, None).unwrap();
+        let published =
+            rustix::fs::statat(&prefix, entry.sha256.as_str(), AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!(published.st_mode & 0o777, 0o444);
         let files = vec![entry];
         let source = "owner/repo".to_owned();
         let revision = "a".repeat(40);
