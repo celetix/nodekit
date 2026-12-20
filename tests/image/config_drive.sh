@@ -45,15 +45,15 @@ if [ "$profile" = dhcp ]; then
     ( configure_dhcp )
 else
     configure_static
-    [ "$cfg_cidr:$cfg_gateway" = '192.0.2.21/24:192.0.2.1' ]
+    [ "$cfg_host:$cfg_gateway" = '192.0.2.21/24:192.0.2.1' ]
 fi
 find_partition "$disk_label" || exit 96
 [ "${partition##*/}" = "$data_disk" ] || exit 95
 mount_disk
 SH
-printf '%s\n' 'CIDR=192.0.2.21/24' 'GATEWAY=192.0.2.1' 'DNS=192.0.2.2,192.0.2.3' \
-    'DISK_LABEL=CUSTOM_DATA' > "$root/config/config.env"
-printf 'DISK_LABEL=CUSTOM_DATA\n' > "$root/dhcp/config.env"
+printf '%s\n' 'HOST=192.0.2.21/24' 'GATEWAY=192.0.2.1' 'DNS=192.0.2.2,192.0.2.3' \
+    'DISK_LABEL=CUSTOM_DATA' 'MODEL_HOST=static.example' > "$root/config/config.env"
+printf '%s\n' 'DISK_LABEL=CUSTOM_DATA' 'MODEL_HOST=dhcp.example' > "$root/dhcp/config.env"
 make_disk() {
     local image="$root/$1.img"
     truncate -s 68M "$image"
@@ -85,6 +85,8 @@ data=${loops[0]##*/}p1
 attach --read-only "$root/dhcp.img"
 config=${loops[1]##*/}p1
 probe dhcp
+[[ $(</run/model-host) == dhcp.example && $(stat -c %a /run/model-host) == 444 ]]
+rm /run/model-host
 findmnt -n --mountpoint /run/data-disk -O rw,nosuid,nodev,noexec -t ext4
 umount /run/data-disk
 rmdir /run/data-disk
@@ -94,7 +96,9 @@ attach --read-only "$root/config.img"
 config=${loops[1]##*/}p1
 reject dhcp unexpected-static-network
 [[ ! -e /run/config-drive && ! -s /etc/resolv.conf ]]
+rm /run/model-host
 probe static
+[[ $(</run/model-host) == static.example && $(stat -c %a /run/model-host) == 444 ]]
 cmp /etc/resolv.conf <(printf 'nameserver 192.0.2.2\nnameserver 192.0.2.3\noptions timeout:2 attempts:2\n')
 [[ ! -e /run/config-drive ]]
 findmnt -n --mountpoint /run/data-disk -O rw,nosuid,nodev,noexec -t ext4

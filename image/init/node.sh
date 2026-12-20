@@ -30,6 +30,9 @@ prepare_target_root() {
     for file in /init /usr/bin/setpriv /run/engine-image /etc/ssl/certs/ca-certificates.crt; do
         bind_readonly "$file"
     done
+    if [ -e /run/model-host ] || [ -L /run/model-host ]; then
+        bind_readonly /run/model-host
+    fi
     must "$BOOT" mkdir -m 0755 "$sandbox/run/engine"
     mount_view --bind /run/engine "$sandbox/run/engine"
     # PID 1 retains this mountpoint only after device and mount checks.

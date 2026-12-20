@@ -80,7 +80,39 @@ The root Cargo package provides two service binaries.
 - `src/main.rs` → `nodekit`, the default executable and the existing appliance payload.
 - `src/bin/ca.rs` → `ca`, the CA-target payload (qualification remains open).
 
-`/init` reads Config Drive settings directly. Static networking requires `config.env`; DHCP accepts an optional disk-label override. The build selects the network function.
+### Config Drive
+
+The build selects static networking or DHCP. For a static address, attach a
+read-only ext4 Config Drive with GPT partition label `NODEKIT_CONFIG` and put
+these literal settings in `config.env` at its root:
+
+```dotenv
+HOST=10.0.0.15/24
+GATEWAY=10.0.0.1
+DNS=1.1.1.1
+```
+
+`HOST` is the local IPv4 address with its prefix length. Replace the old `CIDR`
+key when upgrading. DHCP rejects all three network keys and needs no Config Drive
+unless overriding a setting. A Node can use either or both of these optional
+settings with either network profile:
+
+```dotenv
+DISK_LABEL=INFERENCE_SSD
+MODEL_HOST=models.example.com
+```
+
+`DISK_LABEL` defaults to `NODEKIT_DISK`. `MODEL_HOST` defaults to `huggingface.co`;
+use a bare DNS name or IPv4 address, not a URL. The Node fetches missing LFS
+objects from `https://<host>/<owner>/<repo>/resolve/<commit>/<path>` using HTTPS
+port 443, with at most one 302/307 redirect. The configured host can direct a
+transfer to another reachable HTTPS destination. Hugging Face remains the only
+source of metadata, expected hashes and raw Git files. No mirror credentials,
+custom trust roots or automatic fallback. Change the drive and reboot to switch
+hosts; neither the model reference nor the image needs to change. These keys are
+file data, not process environment variables.
+
+### Service startup
 
 In server mode, each `main` generates one owned `KeyPair` and opens its native Attester before
 runtime construction, then moves both into the application run function.

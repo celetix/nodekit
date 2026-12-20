@@ -4,6 +4,7 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeSet, time::Duration};
 
+const HUB: &str = "https://huggingface.co";
 const METADATA_LIMIT: usize = 4 * 1024 * 1024;
 const RAW_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -155,8 +156,45 @@ fn transient(error: &reqwest::Error) -> bool {
     false
 }
 
-// Only the authenticated Hub may supply the temporary location of a large
-// object. No prefix/suffix matching on host names or further redirects.
+// INIT projects only the optional LFS host, not an authority for model identity.
+pub(super) fn download_origin(path: &std::path::Path) -> Result<reqwest::Url, Error> {
+    use std::io::{ErrorKind, Read as _};
+
+    let mut origin = reqwest::Url::parse(HUB)?;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(origin),
+        Err(e) => return Err(e.into()),
+    };
+    let mut host = String::new();
+    file.take(254).read_to_string(&mut host)?;
+    if host.len() > 253
+        || !host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err("invalid model host".into());
+    }
+    origin
+        .set_host(Some(&host))
+        .map_err(|_| "invalid model host")?;
+    if !origin
+        .host_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(&host))
+    {
+        return Err("noncanonical model host".into());
+    }
+    Ok(origin)
+}
+
+// Only the first authenticated resolve response may delegate a transfer.
+// The target supplies bytes, never an inventory, digest or another redirect.
 fn location(headers: &reqwest::header::HeaderMap) -> Result<reqwest::Url, Error> {
     let mut values = headers.get_all(reqwest::header::LOCATION).iter();
     let value = values
@@ -165,21 +203,19 @@ fn location(headers: &reqwest::header::HeaderMap) -> Result<reqwest::Url, Error>
         .ok_or("missing Hub location")?;
     if values.next().is_some()
         || value.len() > 16 * 1024
-        || !value.starts_with("https://")
         || value.contains('\\')
         || value.bytes().any(|b| !b.is_ascii_graphic())
     {
         return Err("invalid Hub location".into());
     }
+    // Reject missing authority and even empty userinfo before URL normalization.
+    let authority = value
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .filter(|host| !host.is_empty() && !host.contains('@'))
+        .ok_or("invalid Hub location")?;
     let url = reqwest::Url::parse(value).map_err(|_| "invalid Hub location")?;
-    if !matches!(
-        url.host_str(),
-        Some("us.aws.cdn.hf.co" | "cas-bridge.xethub.hf.co")
-    ) || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
+    if authority.ends_with(':') || url.port().is_some() || url.fragment().is_some() {
         return Err("unsupported Hub download origin".into());
     }
     Ok(url)
@@ -215,17 +251,23 @@ impl Inventory {
         }
     }
 
+    fn resolve_url(&self, origin: &reqwest::Url, entry: &ModelFile) -> reqwest::Url {
+        let mut url = origin.clone();
+        url.set_path(&format!(
+            "/{}/resolve/{}/{}",
+            self.source, self.revision, entry.path
+        ));
+        url
+    }
+
     pub(super) async fn download(
         &self,
         http: &reqwest::Client,
+        origin: &reqwest::Url,
         entry: &ModelFile,
         offset: u64,
         retries: &mut Retries,
     ) -> Result<Option<reqwest::Response>, Error> {
-        let path = format!(
-            "https://huggingface.co/{}/resolve/{}/{}",
-            self.source, self.revision, entry.path
-        );
         let get = |url: reqwest::Url| {
             let mut request = http.get(url).header("accept-encoding", "identity");
             if offset > 0 {
@@ -233,7 +275,7 @@ impl Inventory {
             }
             request
         };
-        let Some(response) = retries.send(get(reqwest::Url::parse(&path)?)).await? else {
+        let Some(response) = retries.send(get(self.resolve_url(origin, entry))).await? else {
             return Ok(None);
         };
         if matches!(
@@ -320,7 +362,7 @@ async fn get(client: &reqwest::Client, path: &str, limit: u64) -> Result<Vec<u8>
     let mut retries = Retries::default();
     'request: loop {
         let request = client
-            .get(format!("https://huggingface.co/{path}"))
+            .get(format!("{HUB}/{path}"))
             .header("accept-encoding", "identity")
             .timeout(Duration::from_secs(30));
         let Some(mut response) = retries.send(request).await? else {
@@ -434,18 +476,78 @@ mod tests {
     }
 
     #[test]
-    fn only_one_exact_hub_cdn_location_is_accepted() {
+    fn model_host_changes_only_the_resolve_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model-host");
+        let inventory = Inventory {
+            source: "org/repo".into(),
+            revision: "a".repeat(40),
+            files: vec![],
+            digest: format!("sha256:{}", "b".repeat(64)),
+            raw: std::collections::BTreeMap::new(),
+        };
+        let entry = ModelFile {
+            path: "weights/part.safetensors".into(),
+            size: 1,
+            sha256: "c".repeat(64),
+        };
+        let url = |base: &reqwest::Url| inventory.resolve_url(base, &entry);
+        let default = download_origin(&file).unwrap();
+        assert_eq!(
+            url(&default).as_str(),
+            format!(
+                "https://huggingface.co/org/repo/resolve/{}/weights/part.safetensors",
+                inventory.revision
+            )
+        );
+        std::fs::write(&file, "Models.Example").unwrap();
+        let mirror = download_origin(&file).unwrap();
+        assert_eq!(url(&mirror).host_str(), Some("models.example"));
+        assert_eq!(url(&mirror).path(), url(&default).path());
+        assert_eq!(url(&mirror).scheme(), "https");
+        assert_eq!(url(&mirror).port_or_known_default(), Some(443));
+        std::fs::write(&file, "10.0.0.1").unwrap();
+        assert_eq!(download_origin(&file).unwrap().host_str(), Some("10.0.0.1"));
+        for invalid in [
+            "",
+            "https://a",
+            "a:443",
+            "user@a",
+            "a/b",
+            "a?b",
+            "a#b",
+            "a..b",
+            "-a",
+            "a-",
+            "a\n",
+            "127.1",
+            "0x7f000001",
+            &"a".repeat(64),
+        ] {
+            std::fs::write(&file, invalid).unwrap();
+            assert!(download_origin(&file).is_err(), "{invalid:?}");
+        }
+        assert!(download_origin(dir.path()).is_err());
+    }
+
+    #[test]
+    fn resolve_may_delegate_to_one_absolute_https_location() {
         use reqwest::header::{HeaderMap, LOCATION};
         let mut headers = HeaderMap::new();
         assert!(location(&headers).is_err());
         for (value, allowed) in [
             ("https://us.aws.cdn.hf.co/file?test", true),
             ("https://cas-bridge.xethub.hf.co/file", true),
-            ("https://us.aws.cdn.hf.co.evil.invalid/file", false),
-            ("https://user@us.aws.cdn.hf.co/file", false),
-            ("http://us.aws.cdn.hf.co/file", false),
-            ("https://us.aws.cdn.hf.co:8443/file", false),
-            ("https://127.0.0.1/file", false),
+            ("https://us.gcp.cdn.hf.co/file", true),
+            ("https://new-storage.example:443/file?sig=a%2Fb", true),
+            ("https://127.0.0.1/file", true),
+            ("https://user@storage.example/file", false),
+            ("https://@storage.example/file", false),
+            ("https://storage.example/file#fragment", false),
+            ("https://storage.example:/file", false),
+            ("https:///storage.example/file", false),
+            ("http://storage.example/file", false),
+            ("https://storage.example:8443/file", false),
             ("/other", false),
         ] {
             headers.insert(LOCATION, value.parse().unwrap());

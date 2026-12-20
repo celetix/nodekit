@@ -215,17 +215,41 @@ mount_partition() (
     return 1
 )
 
+# A bare DNS name or a dotted-decimal IPv4 address, never a URL or shell input.
+valid_model_host() {
+    local label last="${1##*.}" IFS=.
+    [ "${#1}" -le 253 ] || return 1
+    case "$1" in ''|.*|*.|*..*|*[!a-zA-Z0-9.-]*) return 1 ;; esac
+    set -- $1
+    for label do
+        [ "${#label}" -le 63 ] || return 1
+        case "$label" in -*|*-) return 1 ;; esac
+    done
+    # Reject numeric shorthand and alternative IPv4 spellings normalized by URL parsers.
+    case "$last" in
+        0[xX]*) case "${last#??}" in *[!0-9a-fA-F]*) ;; *) return 1 ;; esac ;;
+        *[!0-9]*) ;;
+        *)
+            [ "$#" -eq 4 ] || return 1
+            for label do uint "$label" 255 || return 1; done ;;
+    esac
+}
+
 parse_config() {
     local line value prefix server seen_disk=0
     while IFS= read -r line || [ -n "$line" ]; do
         value=${line#*=}
         case "$line" in
             '') continue ;;
-            CIDR=*)
-                [ -z "$cfg_cidr" ] && ipv4 "${value%/*}" || return 1
+            HOST=*)
+                [ -z "$cfg_host" ] && ipv4 "${value%/*}" || return 1
                 prefix=${value##*/}
                 uint "$prefix" 32 && [ "$prefix" -gt 0 ] || return 1
-                cfg_cidr=$value ;;
+                cfg_host=$value ;;
+            MODEL_HOST=*)
+                [ "$APPLICATION_ROLE" = nodekit ] && [ -z "$cfg_model_host" ] &&
+                    valid_model_host "$value" || return 1
+                cfg_model_host=$value ;;
             GATEWAY=*)
                 [ -z "$cfg_gateway" ] && ipv4 "$value" || return 1
                 cfg_gateway=$value ;;
@@ -271,7 +295,7 @@ EOF
 }
 
 read_config() {
-    cfg_cidr= cfg_gateway= cfg_dns= disk_label=NODEKIT_DISK
+    cfg_host= cfg_gateway= cfg_dns= cfg_model_host= disk_label=NODEKIT_DISK
     find_partition NODEKIT_CONFIG || stop ambiguous-config-drive
     [ -n "$partition" ] || return 0
     must "$BOOT" mkdir -m 0700 /run/config-drive
@@ -281,14 +305,19 @@ read_config() {
     must "$BOOT" umount -n /run/config-drive
     must "$BOOT" rmdir /run/config-drive
     [ "$valid" = 1 ] || stop invalid-config-file
+    # Only the validated download host crosses the Node's pivot, not the drive.
+    if [ -n "$cfg_model_host" ]; then
+        printf '%s' "$cfg_model_host" > /run/model-host || stop model-host-write
+        must "$BOOT" chmod 0444 /run/model-host
+    fi
 }
 
 configure_static() {
-    [ -n "$cfg_cidr" ] && [ -n "$cfg_gateway" ] && [ -n "$cfg_dns" ] || stop missing-static-network
+    [ -n "$cfg_host" ] && [ -n "$cfg_gateway" ] && [ -n "$cfg_dns" ] || stop missing-static-network
     must "$BOOT" ip link set lo up
     IFS=,; set -- $cfg_dns; unset IFS
     { printf 'nameserver %s\n' "$@" && printf 'options timeout:2 attempts:2\n'; } > /etc/resolv.conf || stop resolver-write
-    must "$BOOT" ip address add "$cfg_cidr" dev eth0
+    must "$BOOT" ip address add "$cfg_host" dev eth0
     must "$BOOT" ip link set eth0 up
     must "$BOOT" ip route add default via "$cfg_gateway" dev eth0
 }
@@ -350,7 +379,7 @@ EOF
 }
 
 configure_dhcp() {
-    [ -z "$cfg_cidr$cfg_gateway$cfg_dns" ] || stop unexpected-static-network
+    [ -z "$cfg_host$cfg_gateway$cfg_dns" ] || stop unexpected-static-network
     must "$BOOT" ip link set lo up
     [ -f /usr/sbin/dhcpcd ] && [ -x /usr/sbin/dhcpcd ] && [ ! -L /usr/sbin/dhcpcd ] || stop missing-dhcpcd
     must /bin/busybox-init mkdir -m 0755 /run/dhcpcd

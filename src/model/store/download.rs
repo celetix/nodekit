@@ -139,6 +139,7 @@ pub struct Cache {
     pub(super) tmp: File,
     preparation: Arc<tokio::sync::Mutex<()>>,
     client: reqwest::Client,
+    download_origin: reqwest::Url,
     slots: Arc<Semaphore>,
 }
 
@@ -147,6 +148,7 @@ impl Cache {
     /// Requires the previously selected data mount and platform HTTPS roots.
     pub fn new(disk: File) -> Result<Self, Error> {
         check_disk(&disk)?;
+        let download_origin = hub::download_origin(std::path::Path::new("/run/model-host"))?;
         let client = hub::client(Duration::from_secs(3600))?;
         let models = directory(&disk, "models")?;
         let blobs = directory(&directory(&models, "blobs")?, "sha256")?;
@@ -156,6 +158,7 @@ impl Cache {
             blobs,
             tmp,
             client,
+            download_origin,
             slots: Arc::new(Semaphore::new(4)),
             preparation: Arc::default(),
         })
@@ -281,7 +284,7 @@ impl Cache {
             _ = changed.changed() => Err("model preparation superseded".into()),
             result = tokio::time::timeout(
                 Duration::from_secs(3600),
-                transfer(&self.client, origin, entry, &mut writer),
+                transfer(&self.client, &self.download_origin, origin, entry, &mut writer),
             ) => result.unwrap_or_else(|e| Err(e.into())),
         };
         // Join even the cancelled write, then unlink or install on the
@@ -314,6 +317,7 @@ impl Cache {
 // unauthenticated partial object left on disk by another process or boot.
 async fn transfer(
     client: &reqwest::Client,
+    download_origin: &reqwest::Url,
     origin: &Inventory,
     entry: &ModelFile,
     writer: &mut tokio::fs::File,
@@ -327,7 +331,10 @@ async fn transfer(
     let mut retries = hub::Retries::default();
     loop {
         // Resolve again at the commit on retry. Never retain a temporary CDN URL.
-        let Some(mut response) = origin.download(client, entry, offset, &mut retries).await? else {
+        let Some(mut response) = origin
+            .download(client, download_origin, entry, offset, &mut retries)
+            .await?
+        else {
             continue;
         };
         let remaining = total.checked_sub(offset).ok_or("invalid transfer offset")?;
@@ -416,9 +423,12 @@ mod tests {
         assert!(origin.raw.contains_key("config.json"));
         assert!(!origin.raw.contains_key("model.safetensors"));
         let http = hub::client(Duration::from_secs(300)).unwrap();
+        let base = reqwest::Url::parse("https://huggingface.co").unwrap();
         for entry in origin.files() {
             let mut staged = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-            transfer(&http, &origin, entry, &mut staged).await.unwrap();
+            transfer(&http, &base, &origin, entry, &mut staged)
+                .await
+                .unwrap();
             staged.flush().await.unwrap();
             let mut file = staged.into_std().await;
             file.rewind().unwrap();

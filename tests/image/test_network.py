@@ -31,6 +31,7 @@ class ConfigDrive(unittest.TestCase):
         source = (ROOT / 'image/init/init.sh').read_text().split('# Optional target hooks.', 1)[0]
         source = source.replace('/etc/resolv.conf', str(root / 'resolver')).replace('/sys/block/', str(root / 'block') + '/')
         source = source.replace('/run/data-disk', str(root / 'data'))
+        source = source.replace('/run/model-host', str(root / 'model-host'))
         source = source.replace('/proc/self/mountinfo', str(root / 'mountinfo'))
         if INIT:
             source += '\nBOOT=' + shlex.quote(str(Path(INIT).resolve())) + '\n'
@@ -54,7 +55,7 @@ mount_partition() { exit 98; }
         return subprocess.run(SHELL + ['-c', source + body], cwd=root, capture_output=True, text=True, timeout=5)
 
     def test_literal_config_and_profile_policy(self):
-        static = b'CIDR=10.0.0.15/24\nGATEWAY=10.0.0.1\nDNS=1.1.1.1,8.8.8.8\n'
+        static = b'HOST=10.0.0.15/24\nGATEWAY=10.0.0.1\nDNS=1.1.1.1,8.8.8.8\n'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = root / 'config.env'
@@ -65,7 +66,7 @@ mount_partition() { exit 98; }
                 body = 'read_config\n'
                 if data is not None:
                     body += 'read_config_file "$PWD/config.env" || stop invalid-config-file\n'
-                body += 'printf "label:%s\\n" "$disk_label"\n'
+                body += 'printf "label:%s\\nmodel:%s\\n" "$disk_label" "$cfg_model_host"\n'
                 if profile == 'dhcp':
                     body += 'must() { [ "$*" = "$BOOT ip link set lo up" ] && exit 0; exit 97; }\n'
                 return self.run_init(root, body + 'configure_' + profile + '\nmount_disk\n')
@@ -82,11 +83,17 @@ mount_partition() { exit 98; }
                 self.assertIn('ip route add default via 10.0.0.1 dev eth0', result.stdout)
                 self.assertIn('model disk unavailable', result.stderr)
                 self.assertEqual((root / 'resolver').read_text(), 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n')
+            for data, profile in [(b'', 'dhcp'), (static, 'static')]:
+                self.assertIn('model:\n', run(data, profile).stdout)
+                configured = run(data + b'MODEL_HOST=models.example\nDISK_LABEL=SSD', profile)
+                self.assertEqual(configured.returncode, 0, configured)
+                self.assertIn('label:SSD\nmodel:models.example\n', configured.stdout)
+                self.assertEqual(run(data + b'CIDR=10.0.0.15/24', profile).returncode, 125)
             for line in static.splitlines():
                 self.assertEqual(run(line, 'dhcp').returncode, 125)
                 self.assertEqual(run(static.replace(line, b''), 'static').returncode, 125)
                 self.assertEqual(run(static + line, 'static').returncode, 125)
-            for invalid in [b'CIDR=10.0.0.1', b'CIDR=10.0.0.1/24/24', b'CIDR=10.0.0.1/0', b'CIDR=10.0.0.1/33',
+            for invalid in [b'HOST=10.0.0.1', b'HOST=10.0.0.1/24/24', b'HOST=10.0.0.1/0', b'HOST=10.0.0.1/33',
                             b'GATEWAY=127.0.0.1', b'GATEWAY=10.00.0.1', b'DNS=1.1.1.1,', b'DNS=1.1.1.1,,1.1.1.1',
                             b'DNS=1.1.1.1,8.8.8.8,2.2.2.2,3.3.3.3', b'DNS=224.1.1.1', b'PREFIX=24', b'BOGUS',
                             b'DISK_LABEL=one\nDISK_LABEL=two', b'DISK_LABEL=NODEKIT_CONFIG', b'DISK_LABEL=/dev/vda',
@@ -98,6 +105,56 @@ mount_partition() { exit 98; }
                     self.assertIn('STOP:invalid-config-file', result.stdout)
             self.assertFalse((root / 'injected').exists())
             self.assertFalse((root / 'data').exists())
+
+    def test_model_host_is_a_literal_node_only_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            longest = '.'.join(['a' * 63] * 3 + ['b' * 61])
+            def parse(value, role='nodekit'):
+                return self.run_init(root, f'''APPLICATION_ROLE={role}
+read_config
+parse_config <<'CONFIG' || stop invalid-config-file
+MODEL_HOST={value}
+CONFIG
+printf '%s' "$cfg_model_host"
+''')
+            for host in ('models.example', 'Mirror-2.example', '10.0.0.1', 'localhost', longest):
+                result = parse(host)
+                self.assertEqual((result.returncode, result.stdout), (0, host))
+            self.assertEqual(parse('models.example', 'ca').returncode, 125)
+            for host in ('', 'host:443', 'https://host', 'x@y', 'x/y', 'x?y', 'x#y', 'x y',
+                         '.host', 'x..y', 'x.', '-x', 'x-.y', 'a_b', '127.1', '010.0.0.1',
+                         '0x7f000001', '256.1.1.1', 'a' * 64, longest + 'z', '$(touch injected)',
+                         'one\nMODEL_HOST=two'):
+                with self.subTest(host=host):
+                    self.assertEqual(parse(host).returncode, 125)
+            self.assertFalse((root / 'injected').exists())
+
+    def test_only_the_selected_host_survives_config_unmount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = self.run_init(root, '''
+find_partition() { partition=fixture; }
+mount_partition() { :; }
+read_config_file() { cfg_model_host=mirror.example; }
+must() {
+    case "$2" in
+        mkdir|rmdir) : ;;
+        umount) unmounted=1 ;;
+        chmod) [ "$unmounted" = 1 ] && clean "$@" ;;
+        *) exit 97 ;;
+    esac
+}
+read_config
+''')
+            self.assertEqual(result.returncode, 0, result)
+            path = root / 'model-host'
+            self.assertEqual(path.read_bytes(), b'mirror.example')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o444)
+            script = (ROOT / 'image/init/node.sh').read_text()
+            self.assertIn('bind_readonly /run/model-host', script.split('prepare_target_root() {')[1].split('\n}')[0])
+            self.assertNotIn('/run/model-host', script.split('engine_generation() {')[1])
+            self.assertNotIn('/run/model-host', (ROOT / 'image/init/ca.sh').read_text())
 
     def test_ca_never_scans_for_model_storage(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -259,7 +316,7 @@ mount_partition() { return 1; }
             for scenario, expected in [("ready", 0), ("timeout", 125), ("exit", 125), ("exit-at-ready", 125)]:
                 body = '''
 clean() { :; }
-cfg_cidr= cfg_gateway= cfg_dns=
+cfg_host= cfg_gateway= cfg_dns=
 checks=0
 child_running() {
     checks=$((checks + 1))

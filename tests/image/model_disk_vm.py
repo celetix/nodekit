@@ -28,7 +28,9 @@ while [ ! -b /dev/vda1 ] || [ ! -b /dev/nvme0n1p1 ]; do
 done
 read_config
 [ ! -e /run/config-drive ]
-[ "$cfg_cidr:$cfg_gateway" = '192.0.2.21/24:192.0.2.1' ]
+[ "$cfg_host:$cfg_gateway" = '192.0.2.21/24:192.0.2.1' ]
+[ "$("$b" stat -c '%u:%g:%a' /run/model-host)" = '0:0:444' ]
+[ "$cfg_model_host" = 'models.example' ]
 configure_static
 mount_disk
 IFS= read -r line </etc/resolv.conf; [ "$line" = 'nameserver 192.0.2.2' ]
@@ -75,10 +77,11 @@ def probe(args, work):
                           input=('\n'.join(paths) + '\n').encode(), stdout=subprocess.PIPE, check=True)
     initrd = work / 'fixture.cpio.gz'
     initrd.write_bytes(gzip.compress(cpio.stdout, mtime=0))
-    config = volume(work, 'NODEKIT_CONFIG', 'config.env', '''CIDR=192.0.2.21/24
+    config = volume(work, 'NODEKIT_CONFIG', 'config.env', '''HOST=192.0.2.21/24
 GATEWAY=192.0.2.1
 DNS=192.0.2.2
 DISK_LABEL=CUSTOM_DATA
+MODEL_HOST=models.example
 ''')
     data = volume(work, 'CUSTOM_DATA', 'marker', 'fixture-data\n')
     cmd = ['qemu-system-x86_64', '-machine', 'q35,accel=tcg', '-cpu', 'max', '-m', '768',
