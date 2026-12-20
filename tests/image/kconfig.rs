@@ -16,6 +16,19 @@ fn tdx_seed_keeps_kvm_guest_x2apic_support_without_host_kvm() {
 }
 
 #[test]
+fn tdx_nvme_requires_the_coherent_dma_pool() {
+    let seed = config_values(include_str!("../../image/config/kernel/base.config")).unwrap();
+    for name in [
+        "CONFIG_INTEL_TDX_GUEST",
+        "CONFIG_BLK_DEV_NVME",
+        "CONFIG_SWIOTLB",
+        "CONFIG_DMA_COHERENT_POOL",
+    ] {
+        assert_eq!(seed.get(name).map(String::as_str), Some("y"), "{name}");
+    }
+}
+
+#[test]
 fn config_rejects_drops_modules_and_duplicate_symbols() {
     assert!(check_config("CONFIG_TEST=y", "CONFIG_TEST=m").is_err());
     assert!(check_config("CONFIG_TEST=y", "").is_err());
